@@ -161,13 +161,13 @@ teardown clear the countdown immediately.
 
 ## Health & stats
 
-| Method | Path | Success | Notes |
-|---|---|---|---|
-| `GET` | `/healthz` | `200` `{"status": "ok"}` | liveness |
-| `GET` | `/readyz` | `200` `{"status":"ok","activeCalls":n,"maxTotal":n}` · `503` `{"status":"draining",...}` | readiness; returns **503 while the server is draining** (SIGTERM) so orchestrators stop new traffic |
-| `GET` | `/api/stats` | `200` `{activeCalls, maxTotal, goroutines, memoryBytes, sysBytes, gcPauseNs, openFds, droppedEvents}` | process/runtime snapshot. `openFds` is `-1` where `/proc` is unavailable; `droppedEvents` counts SSE events dropped because a subscriber buffer was full |
+| Method | Path | Success | Auth | Notes |
+|---|---|---|---|---|
+| `GET` | `/healthz` | `200` `{"status": "ok"}` | no auth (public) | liveness |
+| `GET` | `/readyz` | `200` `{"status":"ok","activeCalls":n,"maxTotal":n}` · `503` `{"status":"draining",...}` | no auth (public) | readiness; returns **503 while the server is draining** (SIGTERM) so orchestrators stop new traffic |
+| `GET` | `/api/stats` | `200` `{activeCalls, maxTotal, goroutines, memoryBytes, sysBytes, gcPauseNs, openFds, droppedEvents}` | requires auth (any valid credential) | process/runtime snapshot. `openFds` is `-1` where `/proc` is unavailable; `droppedEvents` counts SSE events dropped because a subscriber buffer was full |
 
-None of these require auth (LAN trust).
+`/healthz` and `/readyz` are public (LAN trust). `/api/stats` lives under `/api/` and therefore passes through `authMiddleware` like every other `/api/*` route — a credential is required, but no special role.
 
 Rows are scoped to the authenticated principal **before** the 50-record cap
 (`cmd/server/callvisibility.go`): `admin` (and `-auth-disabled`) receives every
