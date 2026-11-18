@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
+
+	"wacalls/internal/voip/call"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -97,6 +100,21 @@ func (m *SessionManager) orderedSessions() []*Session {
 		}
 	}
 	return ordered
+}
+
+// callStats aggregates per-call media counters across all sessions.
+func (m *SessionManager) callStats() []call.CallStats {
+	m.mu.RLock()
+	all := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		all = append(all, s)
+	}
+	m.mu.RUnlock()
+	var out []call.CallStats
+	for _, s := range all {
+		out = append(out, s.reg.statsSnapshot()...)
+	}
+	return out
 }
 
 func (m *SessionManager) infos() []SessionInfo {
@@ -362,5 +380,32 @@ func (m *SessionManager) disconnectAll() {
 	m.mu.RUnlock()
 	for _, s := range all {
 		s.shutdown()
+	}
+}
+
+// drainAll ends every call on every session and waits (bounded) for the
+// detached terminate/reject sends before the process exits.
+func (m *SessionManager) drainAll() {
+	m.mu.RLock()
+	all := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		all = append(all, s)
+	}
+	m.mu.RUnlock()
+	cms := make([]*call.CallManager, 0, len(all))
+	for _, s := range all {
+		cms = append(cms, s.teardownAllCalls()...)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for _, cm := range cms {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			m.log.Warn("drain: timeout waiting for terminate sends")
+			return
+		}
+		if !cm.WaitPendingSends(remain) {
+			m.log.Warn("drain: terminate send still pending for a call")
+			return
+		}
 	}
 }

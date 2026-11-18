@@ -14,6 +14,9 @@ COPY client/package.json client/package-lock.json ./client/
 WORKDIR /src/client
 RUN npm ci
 COPY client/ ./
+# Optional public base URL baked into the client bundle at build time.
+ARG WACALLS_BASE_URL=""
+ENV VITE_WACALLS_BASE_URL=$WACALLS_BASE_URL
 RUN npm run build
 
 # --- Server build ---

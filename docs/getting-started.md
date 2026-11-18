@@ -7,19 +7,29 @@ Practical path from clone to a first call. For the big picture see
 ## Requirements
 
 - **Go 1.26+**
-- **Node 22+** and **npm** (only to build/run the React client — this is what CI uses;
-  `client/package.json` does not declare an `engines` field)
+- **Node 22+** and **npm** (needed for both `sdk/` and `client/` — this is what CI
+  uses; neither `package.json` declares an `engines` field)
 - No C compiler, cgo, or native libraries — the MLow codec is vendored pure Go
   (`internal/voip/media/mlow`).
 
 ## Install
 
+The order matters: clone → Go deps → SDK install/build → client deps. The React client
+imports `wacalls-sdk` from `file:../sdk`, and the SDK's entry point is `dist/index.js`
+— build output that is not committed. Running `npm ci` in `client/` alone leaves the
+SDK unbuilt, so a clean clone fails `npm run build` there.
+
 ```bash
 git clone <repo-url> wacalls-go
 cd wacalls-go
 go mod download
-cd client && npm ci && cd ..
+
+cd sdk && npm ci && npm run build && cd ..   # build the SDK first
+cd client && npm ci && cd ..                 # then the client deps
 ```
+
+`npm ci` (not `npm install`) is the only supported install path in both packages; each
+keeps a committed lockfile.
 
 ## Run the server
 
@@ -90,8 +100,9 @@ first run against an empty volume; the container aborts without it.
 | `-db` | `wacalls.db` | SQLite session database path |
 | `-static` | `client/dist` | Static client directory; served at `/` only if the directory exists |
 | `-debug` | `false` | Verbose logging (includes whatsmeow's internal log) |
-| `-debug-log` | `true` | Emit audio diagnostic events to the ring behind `GET /api/debug/logs` |
+| `-debug-log` | `false` | Emit audio diagnostic events to the ring behind `GET /api/debug/logs` |
 | `-max-calls-per-session` | `8` | Max concurrent calls per session (`0` = unlimited) |
+| `-max-total-calls` | `0` | Max concurrent calls across all sessions (`0` = unlimited) |
 | `-srtp-auth` | `true` | Verify the SRTP HMAC tag on receive (`false` = legacy no-verify) |
 | `-webhook-allow-hosts` | `""` | Comma-separated hostnames webhooks may target (`""` = any host) |
 | `-admin-user` | `admin` | Bootstrap admin username (used only when the users table is empty) |

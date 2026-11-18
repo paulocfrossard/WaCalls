@@ -1,6 +1,7 @@
 import { getClientId } from "./client-id";
 import { sdkClient } from "./sdk-client";
 import { getToken, isBootstrapping, useAuth } from "@/stores/auth";
+import { withBase } from "./base";
 
 const baseHeaders = (): Record<string, string> => {
   const headers: Record<string, string> = {
@@ -48,16 +49,17 @@ const redirectToLogin = (): void => {
 /**
  * Single entry point for authenticated REST calls: adds X-Client-Id, the
  * in-memory session bearer token (when present) and `credentials: "include"`
- * (HttpOnly cookie session), and signs the user out on 401 — except while the
- * boot-time `bootstrapAuth` probe is still resolving, when a 401 is expected
- * for a logged-out visitor and must not trigger a redirect.
+ * (HttpOnly cookie session), applies the runtime base URL and signs the user
+ * out on 401 — except while the boot-time `bootstrapAuth` probe is still
+ * resolving, when a 401 is expected for a logged-out visitor and must not
+ * trigger a redirect.
  */
 export const apiFetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
   const headers = new Headers(init.headers);
   for (const [key, value] of Object.entries(baseHeaders())) {
     if (!headers.has(key)) headers.set(key, value);
   }
-  const r = await fetch(path, { ...init, headers, credentials: "include" });
+  const r = await fetch(withBase(path), { ...init, headers, credentials: "include" });
   if (r.status === 401) {
     if (!isBootstrapping()) redirectToLogin();
     throw new ApiError(401, `${path} ${r.status}`);

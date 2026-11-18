@@ -34,6 +34,8 @@ type server struct {
 	log       *slog.Logger
 	staticDir string
 
+	newBridge func(offerSDP string, log *slog.Logger) (*Bridge, string, error)
+
 	// webhookAllowHosts, when non-empty, restricts webhook registration and
 	// delivery to these exact hostnames (case-insensitive, any port).
 	webhookAllowHosts []string
@@ -78,6 +80,7 @@ type serverOptions struct {
 	DBPath            string
 	StaticDir         string
 	MaxCalls          int
+	MaxTotalCalls     int
 	WebhookAllowHosts []string
 	AdminUser         string
 	AdminPass         string
@@ -195,6 +198,9 @@ func newServer(ctx context.Context, opts serverOptions, log *slog.Logger) (*serv
 	}
 
 	broker := NewBroker()
+	// Global admission cap from main: reject new calls once the total across
+	// all sessions reaches MaxTotalCalls (0 = unlimited).
+	broker.SetMaxTotalCalls(opts.MaxTotalCalls)
 	// SSE keepalive revalidation is read-only: a definitively invalid principal
 	// closes the stream, while a transient lookup failure keeps it open for up
 	// to maxTransientKeepalives (3) consecutive ticks (see authVerdict).
@@ -275,6 +281,9 @@ func newServer(ctx context.Context, opts serverOptions, log *slog.Logger) (*serv
 			log.Warn("revoked api keys owned by the dev user", "count", n)
 		}
 	}
+	// The merged HTTP API (and its tests) create bridges through this hook;
+	// without it the WebRTC answer endpoint would call a nil function.
+	s.newBridge = NewBridge
 	s.runAuditRetention(ctx)
 	return s, nil
 }

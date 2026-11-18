@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("DELETE /api/auth/keys/{id}", s.requireRole("admin", s.handleApiKeyDelete))
 
 	mux.HandleFunc("GET /api/sessions", s.handleSessionList)
+	mux.HandleFunc("GET /api/sessions/{sid}", s.handleSessionGet)
 	mux.HandleFunc("POST /api/sessions", s.handleSessionCreate)
 	mux.HandleFunc("DELETE /api/sessions/{sid}", s.handleSessionDelete)
 	mux.HandleFunc("POST /api/sessions/{sid}/logout", s.handleSessionLogout)
@@ -57,8 +59,15 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /api/webhooks", s.requireRole("admin", s.handleWebhookList))
 	mux.HandleFunc("DELETE /api/webhooks/{id}", s.requireRole("admin", s.handleWebhookDelete))
 
-	// Debug log ring (fed by logbuf; toggle with -debug-log). Admin-only.
+	// Debug log ring (fed by logbuf; toggle with -debug-log). Admin-only:
+	// the payload exposes call IDs, SSRCs and audio telemetry.
 	mux.HandleFunc("GET /api/debug/logs", s.requireRole("admin", s.handleDebugLogs))
+
+	// Health/readiness (no auth; LAN-facing). /healthz is liveness; /readyz
+	// reports active calls and relay readiness for orchestrators.
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
+	mux.HandleFunc("GET /api/stats", s.handleStats)
 
 	if s.staticDir != "" {
 		if _, err := os.Stat(s.staticDir); err == nil {
@@ -388,6 +397,14 @@ func (s *server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.sessions.infos()})
 }
 
+func (s *server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
+	sess := s.sessionByID(w, r.PathValue("sid"))
+	if sess == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, sess.info())
+}
+
 func (s *server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
@@ -516,7 +533,7 @@ func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Reque
 	// registered. Every path that does not commit the claim — including an
 	// unexpected return or panic — releases the reservation via defer.
 	if !s.broker.ReserveOwner(ownerKey, "") {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
 	committed := false
@@ -526,13 +543,18 @@ func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Reque
 		}
 	}()
 	if max := s.sessions.maxCalls; max > 0 && sess.reg.count() >= max {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "max concurrent calls"})
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "max concurrent calls", "code": "session_limit"})
+		return
+	}
+	if !s.broker.tryAdmit() {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "max total calls", "code": "global_limit"})
 		return
 	}
 	peer := types.NewJID(normalizePhone(body.Phone), types.DefaultUserServer)
 
 	callID, err := sess.startOutgoing(r.Context(), peer, false)
 	if err != nil {
+		// startOutgoing already released the admission slot via removeCall.
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -557,6 +579,9 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
 		return
 	}
+	// Validate the body BEFORE claiming ownership, so a bad request cannot
+	// leave the call claimed with no bridge.
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
 		SDPOffer string `json:"sdp_offer"`
 	}
@@ -564,8 +589,23 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sdp_offer required"})
 		return
 	}
-	bridge, answer, err := NewBridge(body.SDPOffer, s.log)
+	owner := clientID(r)
+	// The busy check is principal-scoped (ownerKey) so a spoofed X-Client-Id
+	// cannot hide an operator's live call; the claim below keeps main's raw
+	// owner guard.
+	if osid, oid, ok := s.broker.ownerActiveCall(s.ownerKey(r)); ok && !(osid == sess.id && oid == callID) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
+		return
+	}
+	if !s.broker.setOwner(sess.id, callID, owner) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "claimed by another client", "code": "call_claimed"})
+		return
+	}
+	s.broker.broadcastCallList()
+	bridge, answer, err := s.newBridge(body.SDPOffer, s.log)
 	if err != nil {
+		sess.removeCall(callID)
+		s.broker.endCall(sess.id, callID, string(core.EndCallReasonUserEnded))
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -574,9 +614,14 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 	// Track every assignment: OnBrowserPCM assigned twice for the same call
 	// (two bridges surviving setBridge) is a duplication path.
 	logbuf.LogEvent("webrtc-assign", logbuf.LevelInfo, "OnBrowserPCM assigned", map[string]any{
-		"call_id": callID, "session_id": sess.id,
+		"call_id": callID, "session_id": sess.id, "peer": func() string {
+			if rec, ok := s.broker.getCall(sess.id, callID); ok {
+				return maskPeer(rec.Peer)
+			}
+			return "unknown"
+		}(),
 	})
-	bridge.OnBrowserPCM = func(pcm []float32) {
+	bridge.SetOnBrowserPCM(func(pcm []float32) {
 		// Rate-limited 5/s: mic pushes ~125 frames/s into this closure.
 		if logbuf.Enabled() && logbuf.Allow("uplink-mic:"+callID, 5) {
 			rms, peak := logbuf.PCMStats(pcm)
@@ -588,11 +633,18 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 			})
 		}
 		ac.cm.FeedCapturedPCM(pcm)
+	})
+	bridge.SetOnTerminalICE(func() {
+		go sess.holdCallOnBridgeDetach(callID, bridge)
+	})
+	// The call can vanish (end/reject/teardown) between the registry check
+	// above and this swap: setBridge reports it, and we answer 404 rather
+	// than 200 with an SDP answer for a call that no longer exists (the
+	// bridge it just built is closed by setBridge itself).
+	if !sess.setBridge(callID, bridge) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
+		return
 	}
-	bridge.OnTerminalICE = func() {
-		go sess.terminateCall(callID, core.EndCallReasonUserEnded)
-	}
-	sess.setBridge(callID, bridge)
 	writeJSON(w, http.StatusOK, map[string]string{"sdp_answer": answer})
 }
 
@@ -607,12 +659,26 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 	// recordOwner is what the SPA compares against its own client id.
 	ownerKey := s.ownerKey(r)
 	recordOwner := clientID(r)
+	owner := recordOwner
+
+	// Only an inbound ringing call can be accepted. A stray accept for an
+	// outbound/live call must not claim or tear it down.
+	if !ac.cm.CanAcceptID(id) {
+		// Retry by the owner of an already-accepted call is a no-op.
+		if ac.cm.AlreadyAccepted(id) && s.broker.isOwnerOrUnclaimed(sess.id, id, owner) {
+			writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": id}})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "call is not in an acceptable state", "code": "not_acceptable"})
+		return
+	}
+
 	// Reserve the bucket atomically for this specific call before the
 	// ownership checks, closing the TOCTOU window between the check and the
 	// commit. The reservation is released by the deferred cleanup on every
 	// path that does not reach a successful setOwner, including panics.
 	if !s.broker.ReserveOwner(ownerKey, id) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
 	committed := false
@@ -621,15 +687,31 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 			s.broker.ReleaseOwner(ownerKey, id)
 		}
 	}()
-	if other := s.broker.ownerActiveCall(ownerKey); other != "" && other != id {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call"})
+	if osid, oid, ok := s.broker.ownerActiveCall(ownerKey); ok && !(osid == sess.id && oid == id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
 	// Accept first, claim afterwards: committing the ownership before the
 	// call is actually accepted would leave the bucket held by a call that
 	// never got accepted when AcceptCall fails.
 	if err := ac.cm.AcceptCall(r.Context(), id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		// AbortAccept is atomic: it rolls back only if the call is still
+		// ringing, so a concurrent accept that already won is never torn down.
+		aborted, accepted, gone := ac.cm.AbortAccept(r.Context(), id)
+		switch {
+		case aborted:
+			sess.removeCall(id)
+			s.broker.endCall(sess.id, id, string(core.EndCallReasonUserEnded))
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		case gone:
+			// The call ended meanwhile: release the claim/registry slot.
+			sess.removeCall(id)
+			s.broker.endCall(sess.id, id, string(core.EndCallReasonUserEnded))
+		case accepted:
+			// Another accept won the race; keep its live call untouched.
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": id}})
 		return
 	}
 	if !s.broker.setOwner(id, recordOwner, ownerKey) {
@@ -647,30 +729,96 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	committed = true
+	s.broker.broadcastCallList()
 	s.broker.emitIncomingClaimed(sess.id, id, recordOwner)
 	writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": id}})
 }
 
 func (s *server) doReject(sess *Session, w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if ac, ok := sess.reg.get(id); ok {
-		_ = ac.cm.RejectCall(r.Context(), id, core.EndCallReasonDeclined)
+	owner := clientID(r)
+	// Resolve the call through THIS session first: a callID from another
+	// session must never be rejected/ended through this session's handler.
+	ac, ok := sess.reg.get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
+		return
 	}
+	if !s.broker.isOwnerOrUnclaimed(sess.id, id, owner) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "claimed by another client", "code": "call_claimed"})
+		return
+	}
+	_ = ac.cm.RejectCall(r.Context(), id, core.EndCallReasonDeclined)
 	sess.removeCall(id)
-	s.broker.endCall(id, string(core.EndCallReasonDeclined))
+	s.broker.endCall(sess.id, id, string(core.EndCallReasonDeclined))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *server) doEndCall(sess *Session, w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if ac, ok := sess.reg.get(id); ok {
-		_ = ac.cm.EndCall(r.Context(), core.EndCallReasonUserEnded)
+	owner := clientID(r)
+	// Resolve through THIS session: never end another session's call.
+	ac, ok := sess.reg.get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
+		return
 	}
+	if !s.broker.isOwnerOrUnclaimed(sess.id, id, owner) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "claimed by another client", "code": "call_claimed"})
+		return
+	}
+	_ = ac.cm.EndCallForID(r.Context(), id, core.EndCallReasonUserEnded)
 	sess.removeCall(id)
-	s.broker.endCall(id, string(core.EndCallReasonUserEnded))
+	s.broker.endCall(sess.id, id, string(core.EndCallReasonUserEnded))
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+}
+
+func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	status := http.StatusOK
+	state := "ok"
+	if s.broker.Draining() {
+		status = http.StatusServiceUnavailable
+		state = "draining"
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":      state,
+		"activeCalls": s.broker.ActiveCallCount(),
+		"maxTotal":    s.broker.MaxTotalCalls(),
+	})
+}
+
+func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	fds := -1
+	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
+		fds = len(entries) - 1 // the directory fd itself appears in the listing
+		if fds < 0 {
+			fds = 0
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"activeCalls":   s.broker.ActiveCallCount(),
+		"maxTotal":      s.broker.MaxTotalCalls(),
+		"goroutines":    runtime.NumGoroutine(),
+		"memoryBytes":   m.Alloc,
+		"sysBytes":      m.Sys,
+		"gcPauseNs":     m.PauseNs[(m.NumGC+255)%256],
+		"openFds":       fds,
+		"droppedEvents": s.broker.DroppedEvents(),
+		"calls":         s.sessions.callStats(),
+	})
+}
 func normalizePhone(p string) string {
 	p = strings.TrimSpace(p)
 	p = strings.TrimPrefix(p, "+")

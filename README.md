@@ -77,6 +77,39 @@ sessions while removing the volume does not.
 > that file holds the WhatsApp device credentials, and the image build would package
 > them. Build from `git archive HEAD` as shown above.
 
+### Production deployment (hardened)
+
+The bridge above (`-p 5176:8080`) only maps TCP: the browser-leg WebRTC/DTLS
+runs over **UDP**, so under Docker's default bridge network the peer candidates
+point at the container IP and calls fail to negotiate. Use host networking (or
+macvlan) and cap resources:
+
+```bash
+docker run -d \
+  --network host \
+  --name wecalls \
+  --restart=always \
+  --cpus=4 --memory=4g \
+  --ulimit nofile=65535:65535 \
+  --log-opt max-size=50m --log-opt max-file=5 \
+  -e GOGC=200 -e GOMEMLIMIT=3GiB \
+  -v /var/lib/wacalls:/data \
+  caedpaulofrossard/wacalls:debian \
+  /wacalls -static /opt/client/dist -addr :6060 -db /data/wacalls.db -max-total-calls=16
+```
+
+- **Firewall:** the Go process binds OS-assigned ephemeral UDP ports for ICE;
+  allow LAN → host on the ephemeral range and outbound UDP `3478` (WhatsApp
+  relay). There is no `SettingEngine` port range pinned in code yet.
+- **Logs:** `--log-opt` bounds the Docker json-file driver; the server logs
+  JSON to stderr (`slog.NewJSONHandler`). Keep `-debug-log` **off** (default)
+  in production — enable it only while diagnosing audio.
+- **GOGC / GOMEMLIMIT:** bound GC so N calls do not thrash; set
+  `GOMEMLIMIT` ≈ 80% of `--memory`.
+- **Graceful shutdown:** on SIGTERM the server stops admitting new calls,
+  ends all calls and waits up to 3 s for terminate stanzas before exiting.
+  Give the container at least a 10 s stop grace period.
+
 ---
 
 ## Fork data
@@ -236,8 +269,9 @@ WACALLS_ADMIN_PASSWORD=changeme go run ./cmd/server -static client/dist -addr :8
 | `-db` | `wacalls.db` | SQLite session database path |
 | `-static` | `client/dist` | Static client directory (optional) |
 | `-debug` | `false` | Verbose logging (includes whatsmeow's internal log) |
-| `-debug-log` | `true` | Emit audio diagnostic events to the ring behind `GET /api/debug/logs` |
+| `-debug-log` | `false` | Emit audio diagnostic events to the ring behind `GET /api/debug/logs` |
 | `-max-calls-per-session` | `8` | Max concurrent calls per session (`0` = unlimited) |
+| `-max-total-calls` | `0` | Max concurrent calls across all sessions (`0` = unlimited) |
 | `-srtp-auth` | `true` | Verify the SRTP HMAC tag on receive (`false` = legacy no-verify) |
 | `-webhook-allow-hosts` | `""` | Comma-separated hostnames webhooks may target (`""` = any host) |
 | `-admin-user` | `admin` | Bootstrap admin username (used only when the users table is empty) |
@@ -267,7 +301,8 @@ tagged with the originating `sessionId`.
 
 | Method | Route | Purpose |
 |---|---|---|
-| `GET` | `/api/sessions` | List accounts (id, name, jid, state, paired) |
+| `GET` | `/api/sessions` | List accounts (`{"sessions":[{id,name,jid,state,paired}]}`) |
+| `GET` | `/api/sessions/{sid}` | Get one account |
 | `POST` | `/api/sessions` | Create an account and begin QR pairing |
 | `DELETE` | `/api/sessions/{sid}` | Log out and remove an account |
 | `POST` | `/api/sessions/{sid}/logout` | Disconnect an account (keep it for re-pairing) |
@@ -283,6 +318,9 @@ tagged with the originating `sessionId`.
 | `GET` | `/api/webhooks` | List registered webhooks (secret omitted) |
 | `DELETE` | `/api/webhooks/{id}` | Remove a webhook |
 | `GET` | `/api/debug/logs` | In-memory diagnostic ring (`?since=&limit=`, limit cap 500) |
+| `GET` | `/healthz` | Liveness |
+| `GET` | `/readyz` | Readiness (`503` while draining) |
+| `GET` | `/api/stats` | Runtime/call stats (goroutines, fds, dropped SSE events) |
 
 ---
 

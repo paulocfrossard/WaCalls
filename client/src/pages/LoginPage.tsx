@@ -12,6 +12,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/stores/auth";
+import { withBase } from "@/lib/base";
 
 type LoginResponse = {
   expiresAt: number;
@@ -61,7 +62,7 @@ export const LoginPage = () => {
     setSubmitting(true);
     setError(null);
     try {
-      const r = await fetch("/api/auth/login", {
+      const r = await fetch(withBase("/api/auth/login"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",

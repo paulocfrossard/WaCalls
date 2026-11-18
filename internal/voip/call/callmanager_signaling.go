@@ -11,21 +11,31 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
-func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, peerJid types.JID) {
+func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, peerJid types.JID, callKey []byte) error {
 	info := signaling.ExtractNodeInfo(node)
 	if info == nil {
-		return
+		return &CallError{"offer without call info"}
 	}
+	m.mu.Lock()
+	if m.currentCall != nil && !m.currentCall.IsEnded() {
+		m.mu.Unlock()
+		m.log.Warn("HandleCallOffer ignored: call already in progress", "call_id", info.CallID)
+		return &CallError{"call already in progress"}
+	}
+	m.mu.Unlock()
 	callID := info.CallID
 	creator := wanode.AttrString(info.InnerNode.Attrs, "call-creator")
 	if creator == "" {
 		creator = peerJid.String()
 	}
+	if _, err := types.ParseJID(creator); err != nil {
+		m.log.Error("invalid call-creator in offer", "call_id", callID, "creator", creator, "err", err)
+		return &CallError{"invalid call-creator"}
+	}
 	isVideo := hasChildTag(info.InnerNode, "video")
 
-	callKey, err := signaling.DecryptCallKeyInNode(ctx, m.sock, info.InnerNode, peerJid)
-	if err != nil {
-		m.log.Error("offer decrypt call key", "err", err)
+	if callKey == nil {
+		return &CallError{"offer call key missing"}
 	}
 	relays := signaling.ExtractRelayEndpoints(info.InnerNode)
 	var structured *signaling.ParsedRelayAck
@@ -50,6 +60,11 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 	}
 
 	m.mu.Lock()
+	if m.currentCall != nil && !m.currentCall.IsEnded() {
+		m.mu.Unlock()
+		m.log.Warn("HandleCallOffer ignored: call already in progress", "call_id", callID)
+		return &CallError{"call already in progress"}
+	}
 	call := NewIncomingCall(callID, peerJid.String(), creator, "", mediaType)
 	if callKey != nil {
 		call.EncryptionKey = callKey
@@ -67,6 +82,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		call.RelayData = rd
 	}
 	m.currentCall = call
+	m.acceptedByJid = ""
 	m.initialTransportSent = false
 
 	selfJid := m.sock.OwnLID()
@@ -92,11 +108,23 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 	m.emitState()
 	m.mu.Unlock()
 	m.log.Info("incoming call", "call_id", callID, "peer", peerJid.String(), "video", isVideo, "relays", len(relays))
+	return nil
 }
 
 func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node, peerJid types.JID) {
 	m.mu.Lock()
 	call := m.currentCall
+	if call != nil && call.IsEnded() {
+		m.mu.Unlock()
+		return
+	}
+	// First accept wins: a later accept from a sibling device (or a retransmission)
+	// must not swap acceptedByJid and rekey SRTP under an established media path.
+	if m.acceptedByJid != "" {
+		m.mu.Unlock()
+		m.log.Info("duplicate accept ignored", "accepted_by", m.acceptedByJid, "from", peerJid.String())
+		return
+	}
 	m.mu.Unlock()
 	if call == nil {
 		return
@@ -106,17 +134,31 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 		return
 	}
 
+	var peerKey []byte
 	if signaling.NeedsDecryption(info.Tag) {
-		if peerKey, err := signaling.DecryptCallKeyInNode(ctx, m.sock, info.InnerNode, peerJid); err == nil && peerKey != nil {
-			m.mu.Lock()
-			if call.EncryptionKey != nil && !equalBytes(call.EncryptionKey, peerKey) {
-				m.reinitSrtpLocked(peerKey, peerJid)
-			}
-			m.mu.Unlock()
+		if k, err := signaling.DecryptCallKeyInNode(ctx, m.sock, info.InnerNode, peerJid); err == nil && k != nil {
+			peerKey = k
 		}
 	}
 
 	m.mu.Lock()
+	// Re-check under the lock: a concurrent accept may have won, or cleanup
+	// may have ended/cleared this call, between the guard above and here.
+	if m.acceptedByJid != "" {
+		m.mu.Unlock()
+		m.log.Info("duplicate accept ignored", "accepted_by", m.acceptedByJid, "from", peerJid.String())
+		return
+	}
+	if m.currentCall != call || call.IsEnded() {
+		m.mu.Unlock()
+		m.log.Info("accept ignored: call is gone or ended", "call_id", call.CallID)
+		return
+	}
+	// Rekey only after this accept won, so a losing sibling accept can never
+	// rewrite the SRTP keys under the winner.
+	if len(peerKey) > 0 && call.EncryptionKey != nil && !equalBytes(call.EncryptionKey, peerKey) {
+		m.reinitSrtpLocked(peerKey, peerJid)
+	}
 	_ = call.ApplyTransition(Transition{Type: TransitionRemoteAccepted})
 	m.emitState()
 	m.acceptedByJid = peerJid.String()
@@ -128,7 +170,17 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 	m.initSrtpKeysLocked()
 	hasConn := m.relay.HasConnection()
 	relayData := call.RelayData
+	calleeDevices := append([]types.JID(nil), m.calleeDevices...)
+	basePeer := call.PeerJid
 	m.mu.Unlock()
+
+	// Resolve sibling identity outside the lock (may hit the network).
+	var siblings []types.JID
+	for _, dev := range calleeDevices {
+		if !m.sameDeviceExact(dev.String(), peerJid.String()) {
+			siblings = append(siblings, dev)
+		}
+	}
 
 	m.log.Info("remote accepted call", "call_id", call.CallID, "peer", peerJid.String(),
 		"relay_connected", hasConn, "relay_endpoints", relayEndpointCount(relayData))
@@ -137,6 +189,15 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 
 	callID := call.CallID
 	creator := wanode.MustJID(call.CallCreator)
+	if len(siblings) > 0 {
+		elsewhere := signaling.BuildTerminateElsewhereStanza(wanode.MustJID(basePeer), callID, creator, siblings)
+		if err := m.sock.SendNode(ctx, elsewhere); err != nil {
+			m.log.Warn("accepted_elsewhere fanout failed; sibling devices may keep ringing",
+				"call_id", callID, "err", err)
+		} else {
+			m.log.Info("accepted_elsewhere sent to non-answering devices", "call_id", callID, "devices", len(siblings))
+		}
+	}
 	transport := waBinary.Node{
 		Tag:   "call",
 		Attrs: waBinary.Attrs{"to": peerJid, "id": signaling.GenerateCallStanzaID()},
@@ -188,11 +249,23 @@ func (m *CallManager) HandleCallTransport(ctx context.Context, node *waBinary.No
 		"relays", len(relays), "already_connected", m.relay.HasConnection())
 	if len(relays) > 0 && !m.relay.HasConnection() {
 		m.mu.Lock()
+		if m.currentCall != call || call.IsEnded() {
+			m.mu.Unlock()
+			return
+		}
 		if call.RelayData == nil {
 			call.RelayData = &core.RelayData{}
 		}
 		call.RelayData.Endpoints = relays
 		m.mu.Unlock()
+		// Re-check before dialing: the call may have ended/replaced since the
+		// guard above (connectRelays does network I/O).
+		m.mu.Lock()
+		stale := m.currentCall != call || call.IsEnded()
+		m.mu.Unlock()
+		if stale {
+			return
+		}
 		m.connectRelays(relays)
 	}
 }
@@ -226,16 +299,19 @@ func (m *CallManager) HandleCallAck(ctx context.Context, node *waBinary.Node) {
 		HbhKey:          parsed.HbhKey,
 	}
 
-	ourBase := wanode.CleanJID(m.ownCredJid())
+	ourBases := m.ownBaseJIDs()
 	if len(parsed.ParticipantJids) > 0 {
-		ourDeviceJid := ensureDeviceJid(findOurDevice(parsed.ParticipantJids, ourBase, m.ownCredJid()))
+		ourDeviceJid := ensureDeviceJid(findOurDevice(parsed.ParticipantJids, ourBases, m.ownCredJid()))
 		newSelf := media.GenerateSecureSsrc(call.CallID, ourDeviceJid, 0)
 		if newSelf != m.selfSsrc {
 			m.selfSsrc = newSelf
 			m.rtpSession = media.NewWhatsAppOpusSession(newSelf)
 		}
-		if peer := firstPeerDevice(parsed.ParticipantJids, ourBase); peer != "" {
+		if peer := firstPeerDevice(parsed.ParticipantJids, ourBases); peer != "" {
 			m.peerSsrcs = []uint32{media.GenerateSecureSsrc(call.CallID, ensureDeviceJid(peer), 0)}
+		} else {
+			m.actualPeerSet = false
+			m.log.Warn("participant list has no peer device; waiting for first RTP packet to learn SSRC", "call_id", call.CallID)
 		}
 		if call.EncryptionKey != nil {
 			m.initSrtpKeysLocked()
@@ -259,18 +335,39 @@ func (m *CallManager) HandleCallAck(ctx context.Context, node *waBinary.Node) {
 }
 
 func (m *CallManager) HandleCallTerminate(node *waBinary.Node) {
+	sender := wanode.AttrString(node.Attrs, "from")
+
 	m.mu.Lock()
 	call := m.currentCall
-	if call == nil {
-		m.mu.Unlock()
+	acc := m.acceptedByJid
+	m.mu.Unlock()
+	if call == nil || call.IsEnded() {
 		return
 	}
+	// After an accept, only the answering device may end the call. A sibling
+	// that kept ringing times out and sends its own reject/terminate, which
+	// must not tear down the live call. Resolve identity OUTSIDE the lock:
+	// sameDeviceJID may hit the network (ResolveLIDForPN).
+	if acc != "" && sender != "" && !m.sameDeviceJID(sender, acc) {
+		m.log.Info("terminate from non-answering device ignored",
+			"call_id", call.CallID, "from", sender, "accepted_by", acc)
+		return
+	}
+
 	info := signaling.ExtractNodeInfo(node)
 	reason := core.EndCallReasonUserEnded
 	if info != nil {
 		if r := wanode.AttrString(info.InnerNode.Attrs, "reason"); r != "" {
 			reason = core.EndCallReason(r)
 		}
+	}
+
+	m.mu.Lock()
+	// Re-check under the lock: the call may have ended/changed during the
+	// identity resolution above.
+	if m.currentCall != call || call.IsEnded() {
+		m.mu.Unlock()
+		return
 	}
 	m.log.Info("call terminated by peer", "call_id", call.CallID, "reason", string(reason))
 	_ = call.ApplyTransition(Transition{Type: TransitionTerminated, Reason: reason})

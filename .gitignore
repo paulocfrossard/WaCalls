@@ -46,3 +46,6 @@ debug.md
 .env
 .env.*
 !.env.example
+
+# Go build artifact from `go build ./cmd/server/`
+/server

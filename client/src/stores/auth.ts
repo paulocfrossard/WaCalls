@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { withBase } from "@/lib/base";
 
 type AuthState = {
   user: string | null;
@@ -109,7 +110,7 @@ export const bootstrapAuth = (): Promise<void> => {
   bootstrapPromise = (async () => {
     if (getToken() !== null) return;
     try {
-      const r = await fetch("/api/auth/me", {
+      const r = await fetch(withBase("/api/auth/me"), {
         method: "GET",
         credentials: "include",
         headers: { Accept: "application/json" },

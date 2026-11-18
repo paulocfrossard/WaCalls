@@ -63,28 +63,27 @@ cmd/server/          HTTP entrypoint + all server-side glue (see architecture.md
 internal/wa/         whatsmeow adapter
 internal/voip/       core, wanode, signaling, transport, media (+ mlow), call, logbuf
 client/              React 19 + Vite 7 SPA (see architecture.md for the src map)
+sdk/                 vanilla TypeScript SDK (npm package, built to `dist/` with tsup;
+                     consumed by `client/` as `file:../sdk`)
 docs/                this tree
-ideias.md            living brainstorm (pt-BR) — source of truth for ideas/status
-implementacao.md     living implementation plan (pt-BR) — Pré-requisitos/Passos/
-                     Riscos/Critério de verificação per item
 ```
 
-Planning docs (`ideias.md`, `implementacao.md`) follow an item template:
-`Pré-requisitos → Passos → Riscos → Critério de verificação`. Mirror that discipline in
-changes: every behavior change needs a verification criterion.
+Every behavior change needs a verification criterion. State the preconditions, the
+steps, the risks, and how to verify the result before you open the change.
 
 ## Database
 
-SQLite via `modernc.org/sqlite` (pure Go). Schema created idempotently at startup
-(`cmd/server/sessionstore.go`):
+SQLite via `modernc.org/sqlite` (pure Go). Six tables are created idempotently at
+startup (`CREATE TABLE IF NOT EXISTS`) by two stores:
 
-```sql
-CREATE TABLE IF NOT EXISTS sessions (
-  id   TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  jid  TEXT
-);
-```
+| Table | Store | Purpose |
+|---|---|---|
+| `sessions` | `cmd/server/sessionstore.go` | Linked WhatsApp accounts (id, name, JID, paired flag) |
+| `users` | `cmd/server/authstore.go` | Login accounts (username, bcrypt hash, role) |
+| `api_keys` | `cmd/server/authstore.go` | API keys (SHA-256 hash + display prefix, revocable) |
+| `sessions_auth` | `cmd/server/authstore.go` | Browser sessions (hashed token, expiry, revocation) |
+| `audit_log` | `cmd/server/authstore.go` | Auth audit trail (30-day retention) |
+| `webhooks` | `cmd/server/webhookstore.go` | Webhook registrations (url, secret, event filter) |
 
 - Path: `-db` flag (default `wacalls.db`, working directory).
 - `wacalls.db*` files are **gitignored** and hold WhatsApp session secrets — never
@@ -109,6 +108,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 ## Docs workflow
 
 - This tree is the expanded documentation; root `README.md` stays short and links here.
-- Anything asserted in `docs/` must trace to code, CI, or the planning files.
-- Status quotes from `ideias.md` / `implementacao.md` are date-stamped — when a status
-  changes, update both the plan file and `media-pipeline.md`.
+- Anything asserted in `docs/` must trace to code or CI.
+- Status tables are code-verified and date-stamped — when the code changes, update the
+  matching doc in the same change.

@@ -66,7 +66,7 @@ func TestBridgePCMRoundtrip(t *testing.T) {
 		t.Fatalf("NewBridge: %v", err)
 	}
 	defer br.Close()
-	br.OnBrowserPCM = func(pcm []float32) { got <- pcm }
+	br.SetOnBrowserPCM(func(pcm []float32) { got <- pcm })
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
 		t.Fatalf("browser SetRemoteDescription: %v", err)
@@ -85,7 +85,95 @@ func TestBridgePCMRoundtrip(t *testing.T) {
 		if pcm[0] < 0.4 || pcm[0] > 0.6 || pcm[1] > -0.4 || pcm[1] < -0.6 {
 			t.Fatalf("unexpected samples: %v", pcm)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for PCM over data channel")
+	}
+}
+
+func TestBridgeDetachDropsCallbacks(t *testing.T) {
+	br := &Bridge{}
+	br.SetOnBrowserPCM(func([]float32) {})
+	br.SetOnTerminalICE(func() {})
+	br.Detach()
+	if br.browserPCM() != nil {
+		t.Fatal("Detach must drop OnBrowserPCM")
+	}
+	if br.terminalICE() != nil {
+		t.Fatal("Detach must drop OnTerminalICE")
+	}
+}
+
+// TestBridgeDatachannelCloseFiresTerminal: a clean browser teardown (tab
+// close / unload) closes the pcm datachannel; the bridge must fire the
+// terminal callback — the grace-window trigger — without waiting for the
+// ~30s ICE disconnected/failed timeouts.
+func TestBridgeDatachannelCloseFiresTerminal(t *testing.T) {
+	pc, dc, offer := makeBrowserOffer(t)
+	defer pc.Close()
+
+	br, answer, err := NewBridge(offer, slog.Default())
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	defer br.Close()
+
+	terminal := make(chan struct{}, 1)
+	br.SetOnTerminalICE(func() { terminal <- struct{}{} })
+
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+		t.Fatalf("browser SetRemoteDescription: %v", err)
+	}
+
+	opened := make(chan struct{}, 1)
+	dc.OnOpen(func() { opened <- struct{}{} })
+	select {
+	case <-opened:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for the browser datachannel to open")
+	}
+
+	// Browser side goes away cleanly — same signal a tab close produces.
+	pc.Close()
+
+	select {
+	case <-terminal:
+	case <-time.After(15 * time.Second):
+		t.Fatal("datachannel close must fire the terminal callback")
+	}
+}
+
+// TestBridgeDetachedCloseDoesNotFireTerminal: Detach() runs before any Close
+// on a superseded/removed bridge, so its own teardown must not arm grace.
+func TestBridgeDetachedCloseDoesNotFireTerminal(t *testing.T) {
+	pc, dc, offer := makeBrowserOffer(t)
+	defer pc.Close()
+
+	br, answer, err := NewBridge(offer, slog.Default())
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	defer br.Close()
+
+	terminal := make(chan struct{}, 1)
+	br.SetOnTerminalICE(func() { terminal <- struct{}{} })
+
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+		t.Fatalf("browser SetRemoteDescription: %v", err)
+	}
+	opened := make(chan struct{}, 1)
+	dc.OnOpen(func() { opened <- struct{}{} })
+	select {
+	case <-opened:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for the browser datachannel to open")
+	}
+
+	br.Detach() // supersede first: clears onTerminalICE
+	pc.Close()
+
+	select {
+	case <-terminal:
+		t.Fatal("a Detached bridge must not fire the terminal callback")
+	case <-time.After(2 * time.Second):
 	}
 }

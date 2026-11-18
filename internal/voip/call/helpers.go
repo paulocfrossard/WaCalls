@@ -1,11 +1,13 @@
 package call
 
 import (
+	"context"
 	"strings"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/wanode"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
 )
 
 func hasChildTag(n *waBinary.Node, tag string) bool {
@@ -27,18 +29,91 @@ func ensureDeviceJid(jid string) string {
 	return strings.Replace(jid, "@", ":0@", 1)
 }
 
-func findOurDevice(participants []string, ourBase, fallback string) string {
-	for _, jid := range participants {
-		if wanode.CleanJID(jid) == ourBase && strings.Contains(jid, ":") {
-			return jid
+// isOwnBase reports whether jid (device or not) resolves to one of our own
+// identities (LID and/or PN).
+func isOwnBase(jid string, ownBases []string) bool {
+	clean := wanode.CleanJID(jid)
+	for _, b := range ownBases {
+		if b != "" && clean == b {
+			return true
+		}
+	}
+	return false
+}
+
+func findOurDevice(participants []string, ownBases []string, fallback string) string {
+	// Prefer the device form of the first identity (ownBaseJIDs lists the
+	// credential JID first), then any other own identity.
+	for _, base := range ownBases {
+		for _, jid := range participants {
+			if strings.Contains(jid, ":") && wanode.CleanJID(jid) == base {
+				return jid
+			}
 		}
 	}
 	return fallback
 }
 
-func firstPeerDevice(participants []string, ourBase string) string {
+// sameDeviceJID reports whether two JID strings are the same DEVICE (or the
+// same LID/PN alias of that device). Different devices of the same account are
+// NOT the same. Returns true on uncertainty so a legitimate terminate from the
+// answering device is never dropped.
+func (m *CallManager) sameDeviceJID(a, b string) bool {
+	if a == "" || b == "" || m.sock == nil {
+		return true
+	}
+	if a == b {
+		return true
+	}
+	ja, ea := types.ParseJID(a)
+	jb, eb := types.ParseJID(b)
+	if ea != nil || eb != nil {
+		return true
+	}
+	// Only when BOTH sides carry a concrete device number can we prove they
+	// are different devices. Device 0 (bare JID) is treated as unknown so a
+	// terminate from the answering device is never dropped just because one
+	// spelling omits the device suffix.
+	if ja.Device != 0 && jb.Device != 0 && ja.Device != jb.Device {
+		return false
+	}
+	ca, cb := wanode.CleanJID(a), wanode.CleanJID(b)
+	if ca == cb {
+		return true
+	}
+	// Same device number: tolerate LID/PN spelling of the same account.
+	la := m.sock.ResolveLIDForPN(context.Background(), ja.ToNonAD())
+	lb := m.sock.ResolveLIDForPN(context.Background(), jb.ToNonAD())
+	return wanode.CleanJID(la.String()) == wanode.CleanJID(lb.String())
+}
+
+// sameDeviceExact is the strict sibling comparison: the device numbers must
+// match exactly (device 0 only matches device 0). Used to decide which callee
+// devices are "siblings" that must be told to stop ringing.
+func (m *CallManager) sameDeviceExact(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" || m.sock == nil {
+		return false
+	}
+	ja, ea := types.ParseJID(a)
+	jb, eb := types.ParseJID(b)
+	if ea != nil || eb != nil || ja.Device != jb.Device {
+		return false
+	}
+	ca, cb := wanode.CleanJID(a), wanode.CleanJID(b)
+	if ca == cb {
+		return true
+	}
+	la := m.sock.ResolveLIDForPN(context.Background(), ja.ToNonAD())
+	lb := m.sock.ResolveLIDForPN(context.Background(), jb.ToNonAD())
+	return wanode.CleanJID(la.String()) == wanode.CleanJID(lb.String())
+}
+
+func firstPeerDevice(participants []string, ownBases []string) string {
 	for _, jid := range participants {
-		if wanode.CleanJID(jid) != ourBase {
+		if !isOwnBase(jid, ownBases) {
 			return jid
 		}
 	}

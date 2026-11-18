@@ -44,6 +44,8 @@ export interface WaCallsConfig {
   micId?: string | null;
   /** Optional output deviceId (setSinkId) for the internal downlink <audio>. */
   outId?: string | null;
+  /** Optional session IDs to scope the SSE stream to (server filters by them). */
+  sessions?: string[] | null;
 }
 
 export type CallStatus = "starting" | "ringing" | "connected" | "ended";
@@ -142,6 +144,23 @@ const asString = (v: unknown): string => (typeof v === "string" ? v : "");
 const asNumber = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) ? v : undefined;
 
+/** Per-tab leg claim key prefix (M1): marks that THIS tab holds the WebRTC
+ *  leg for a call, so a second tab of the same profile cannot steal it via
+ *  resume and the client can tell "my leg" from "another tab's call". */
+const LEG_CLAIM_PREFIX = "wacalls.leg.";
+
+/** Write the per-tab leg claim. No-op outside the browser (SSR/tests). */
+const setLegClaim = (callId: string): void => {
+  if (typeof sessionStorage === "undefined") return;
+  sessionStorage.setItem(LEG_CLAIM_PREFIX + callId, "1");
+};
+
+/** Drop the per-tab leg claim. No-op outside the browser (SSR/tests). */
+const clearLegClaim = (callId: string): void => {
+  if (typeof sessionStorage === "undefined") return;
+  sessionStorage.removeItem(LEG_CLAIM_PREFIX + callId);
+};
+
 export class WaCallsClient {
   readonly #cfg: Required<Pick<WaCallsConfig, "baseUrl" | "clientId">> & WaCallsConfig;
   readonly #emitter = new Emitter<WaCallsClientEvents>();
@@ -157,6 +176,14 @@ export class WaCallsClient {
   #muted = false;
   /** In-flight lock for #openMedia: only one media open at a time (first wins). */
   #mediaOpening = false;
+  /** A server-side call this client owns but has NO browser leg for yet
+   *  (POST /calls or /accept succeeded; #openMedia still running, up to ~4s
+   *  of mic + ICE gathering). Such a call has no grace path server-side
+   *  (grace arms only from a bridge), so pagehide must end it explicitly —
+   *  disconnect() falls back to this when #active is null. */
+  #pending: { sessionId: string; callId: string } | null = null;
+  /** Deferred base URL to apply once the active call ends. */
+  #pendingBaseUrl: string | null = null;
   /** Generation token: bumped by each #openMedia claim and by disconnect() —
    *  a stale in-flight open closes its freshly created conn instead of
    *  orphaning it or overwriting `#active`. */
@@ -202,6 +229,22 @@ export class WaCallsClient {
     this.#openEventSource();
   }
 
+  /**
+   * Force a fresh SSE stream without touching the active call. Used after a
+   * bfcache restore, where the frozen EventSource may be silently dead.
+   */
+  reconnectStream(): void {
+    this.#es?.close();
+    this.#es = null;
+    if (this.#reconnectTimer !== null) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+    this.#stopped = false;
+    this.#reconnectMs = RECONNECT_BASE_MS;
+    this.#openEventSource();
+  }
+
   /** Close the SSE stream, cancel reconnects and release any active call. */
   disconnect(): void {
     this.#stopped = true;
@@ -213,13 +256,19 @@ export class WaCallsClient {
     }
     // Invalidate any in-flight #openMedia: the loser closes its own conn.
     this.#mediaGen += 1;
-    const active = this.#active;
-    if (active) {
-      // Best-effort server-side end (fire-and-forget). Local teardown below
-      // does not wait for it and runs even if the DELETE fails.
-      void this.hangup(active.sessionId, active.callId).catch(() => {});
+    // Best-effort server-side end (fire-and-forget) for the owned call: the
+    // open one (has a browser leg; grace would hold it, but disconnect is
+    // only reached without one) or, failing that, the pending legless one —
+    // a starting/accepting call has no grace path and must not orphan.
+    const target = this.#active ?? this.#pending;
+    if (target) {
+      // Local teardown below does not wait for it and runs even if the
+      // DELETE fails.
+      void this.hangup(target.sessionId, target.callId).catch(() => {});
     }
+    this.#pending = null;
     this.#teardownActive();
+    this.#applyPendingBaseUrl();
   }
 
   #openEventSource(): void {
@@ -233,6 +282,11 @@ export class WaCallsClient {
   async #openEventSourceAsync(): Promise<void> {
     if (this.#stopped || this.#es) return;
     const params = new URLSearchParams({ clientId: this.#cfg.clientId });
+    // Optional scope filter (not a credential): restrict the stream to the
+    // configured sessions on the server side.
+    if (this.#cfg.sessions && this.#cfg.sessions.length > 0) {
+      params.set("sessions", this.#cfg.sessions.join(","));
+    }
     // No API key / token in the URL (access-log / Referer leakage). The only
     // query credential is a short-lived single-use ticket; otherwise the
     // stream authenticates cookie-only.
@@ -268,8 +322,9 @@ export class WaCallsClient {
     // we additionally guard that each frame is a JSON object with a "type".
     es.onmessage = (ev) => this.#handleSseData(ev.data);
     es.onerror = () => {
+      if (this.#es !== es) { es.close(); return; }   // stale stream from a previous base
       es.close();
-      if (this.#es === es) this.#es = null;
+      this.#es = null;
       this.#scheduleReconnect();
     };
   }
@@ -361,7 +416,34 @@ export class WaCallsClient {
           ...(endedAt !== undefined ? { endedAt } : {}),
         };
         this.#emitter.emit("call:ended", payload);
-        if (this.#active && this.#active.callId === callId) this.#teardownActive();
+        // M1: per-tab leg claim — drop it when the ended frame matches this
+        // tab's call by composite identity (sessionId+callId, same match as
+        // the #pending/#active drops below; two sessions can share a call id).
+        if (
+          (this.#pending &&
+            this.#pending.callId === callId &&
+            this.#pending.sessionId === payload.sessionId) ||
+          (this.#active &&
+            this.#active.callId === callId &&
+            this.#active.sessionId === payload.sessionId)
+        ) {
+          clearLegClaim(callId);
+        }
+        if (
+          this.#pending &&
+          this.#pending.callId === callId &&
+          this.#pending.sessionId === payload.sessionId
+        ) {
+          this.#pending = null;
+        }
+        // Composite identity: two sessions can surface the same call id.
+        if (
+          this.#active &&
+          this.#active.callId === callId &&
+          this.#active.sessionId === payload.sessionId
+        ) {
+          this.#teardownActive();
+        }
         return;
       }
       default:
@@ -397,7 +479,16 @@ export class WaCallsClient {
       this.#emitError(msg);
       throw new Error(msg);
     }
-    await this.#openMedia(sessionId, callId);
+    this.#pending = { sessionId, callId };
+    try {
+      await this.#openMedia(sessionId, callId);
+    } catch (err) {
+      // The server call is already live and owned by this client. Undo it so
+      // the remote phone does not ring forever with no local media (mirrors
+      // the accept-path compensation in the app hooks).
+      void this.hangup(sessionId, callId).catch(() => {});
+      throw err;
+    }
   }
 
   /** POST .../accept — then opens media (user-triggered; autoplay-safe). */
@@ -410,7 +501,24 @@ export class WaCallsClient {
     // Prefer the server-returned callId (fallback to the argument) when
     // opening media — matches the pre-SDK React client.
     const serverCallId = res?.call?.callId || callId;
+    this.#pending = { sessionId, callId: serverCallId };
     await this.#openMedia(sessionId, serverCallId);
+  }
+
+  /**
+   * Re-opens media for a call that is already live and owned by this client
+   * (page refresh dropped the WebRTC bridge; the server holds the call for a
+   * grace window). No accept call, and NO hangup compensation on failure — the
+   * server call keeps running so the operator can retry.
+   */
+  async resumeCall(sessionId: string, callId: string): Promise<void> {
+    // Refuse rather than tear down a different live call: #openMedia closes
+    // the current #active BEFORE the webrtc POST can be rejected (404/409),
+    // orphaning a working call server-side with only a toast to show for it.
+    if (this.#active && this.#active.callId !== callId) {
+      throw new Error("resumeCall: another call is active; hang up before resuming");
+    }
+    await this.#openMedia(sessionId, callId);
   }
 
   /** POST .../reject — no media involved. */
@@ -427,8 +535,16 @@ export class WaCallsClient {
       active && active.callId === callId && active.sessionId !== sessionId
         ? active.sessionId
         : sessionId;
+    if (this.#pending && this.#pending.callId === callId) {
+      this.#pending = null;
+    }
     try {
-      await this.#request("DELETE", `/api/sessions/${encodeURIComponent(sid)}/calls/${encodeURIComponent(callId)}`);
+      await this.#request(
+        "DELETE",
+        `/api/sessions/${encodeURIComponent(sid)}/calls/${encodeURIComponent(callId)}`,
+        undefined,
+        { keepalive: true },
+      );
     } finally {
       // Local teardown must not depend on DELETE success.
       if (this.#active && this.#active.callId === callId) this.#teardownActive();
@@ -515,6 +631,53 @@ export class WaCallsClient {
     if (audio) void this.#applySink(audio, outId ?? "");
   }
 
+  /** Retarget the API base URL at runtime. Mutates the stored base in place
+   *  (preserving listeners, clientId, mute state) and reopens the SSE stream
+   *  against the new base when connected. If a call is active, the swap is
+   *  deferred until the active call ends (never disconnects mid-call). */
+  setBaseUrl(baseUrl: string): void {
+    if (typeof baseUrl !== "string") {
+      throw new Error("WaCallsClient: config.baseUrl must be a string (use \"\" for same-origin)");
+    }
+    const normalized = baseUrl.replace(/\/+$/, "");
+    if (normalized === this.#cfg.baseUrl && this.#pendingBaseUrl === null) return;
+    if (normalized === this.#cfg.baseUrl) {
+      // reverting to the currently-live base while a swap is deferred: cancel it
+      this.#pendingBaseUrl = null;
+      return;
+    }
+    if (this.#active !== null || this.#mediaOpening) {
+      // Defer both the REST base and the SSE reopen until the call ends.
+      this.#pendingBaseUrl = normalized;
+      return;
+    }
+    this.#cfg.baseUrl = normalized;
+    this.#pendingBaseUrl = null;
+    this.#reopenEventSource();
+  }
+
+  /** Reopen the SSE stream against the current base URL. */
+  #reopenEventSource(): void {
+    if (this.#stopped) return;
+    this.#es?.close();
+    this.#es = null;
+    if (this.#reconnectTimer !== null) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+    this.#reconnectMs = RECONNECT_BASE_MS;
+    this.#openEventSource();
+  }
+
+  /** Apply a deferred base URL after a call ends (called from call-ended). */
+  #applyPendingBaseUrl(): void {
+    const pending = this.#pendingBaseUrl;
+    if (pending === null) return;
+    this.#pendingBaseUrl = null;
+    this.#cfg.baseUrl = pending;
+    this.#reopenEventSource();
+  }
+
   /** callId of the locally-open call, if any. */
   get activeCallId(): string | null {
     return this.#active?.callId ?? null;
@@ -539,7 +702,7 @@ export class WaCallsClient {
     // One active call at a time — replacing a different call tears it down.
     if (this.#active) {
       if (this.#active.callId === callId) return;
-      this.#teardownActive();
+      this.#teardownActive(false);
     }
     // In-flight lock + generation token: two overlapping startCall/answerCall
     // must not both open media and overwrite `#active`. First wins (holds the
@@ -580,8 +743,15 @@ export class WaCallsClient {
       }
       const audio = this.#renderRemote(conn, this.#cfg.outId ?? null);
       this.#active = { callId, sessionId, conn, audio };
+      // M1: per-tab leg claim — this tab now holds the WebRTC leg; a second
+      // tab of the same profile sees no claim and must not steal it via resume.
+      setLegClaim(callId);
+      // The browser leg exists now: grace can hold this call across a
+      // refresh, so it no longer needs the pending DELETE.
+      this.#pending = null;
     } finally {
       this.#mediaOpening = false;
+      if (this.#active === null) this.#applyPendingBaseUrl();
     }
   }
 
@@ -607,9 +777,12 @@ export class WaCallsClient {
     }
   }
 
-  #teardownActive(): void {
+  #teardownActive(applyBase = true): void {
     const active = this.#active;
     if (!active) return;
+    // M1: per-tab leg claim — this tab no longer holds the leg; drop the
+    // claim BEFORE nulling #active so the claim always tracks the live leg.
+    clearLegClaim(active.callId);
     this.#active = null;
     try {
       active.conn.close(); // stops mic tracks + closes AudioContext + pc
@@ -625,6 +798,7 @@ export class WaCallsClient {
         active.audio.remove();
       } catch {}
     }
+    if (applyBase) this.#applyPendingBaseUrl();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -642,7 +816,12 @@ export class WaCallsClient {
     return h;
   }
 
-  async #request<T>(method: "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+  async #request<T>(
+    method: "POST" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: { keepalive?: boolean },
+  ): Promise<T> {
     const url = `${this.#cfg.baseUrl}${path}`;
     const res = await fetch(url, {
       method,
@@ -650,6 +829,8 @@ export class WaCallsClient {
       // Send the HttpOnly session cookie when no bearer is configured, so a
       // cookie-only session authenticates REST calls.
       credentials: "include",
+      // Only the unload/teardown DELETE needs keepalive (size-capped by fetch).
+      ...(opts?.keepalive ? { keepalive: true } : {}),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (!res.ok) {

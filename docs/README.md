@@ -4,9 +4,7 @@ Technical + practical docs for **wacalls** — native WhatsApp 1:1 voice calls f
 browser, in pure Go (no cgo). The root [README](../README.md) stays the short form
 (overview, 10-line quick start, API summary); this tree owns the expanded version.
 
-> **Language:** all docs here are in English. The living planning docs stay in
-> Portuguese and are linked as sources, never translated:
-> [`ideias.md`](../ideias.md), [`implementacao.md`](../implementacao.md).
+> **Language:** all docs here are in English.
 
 ## Module map
 
@@ -15,7 +13,7 @@ browser, in pure Go (no cgo). The root [README](../README.md) stays the short fo
 | [getting-started](./getting-started.md) | first run, QR pairing, dev server, troubleshooting | architecture, security |
 | [architecture](./architecture.md) | you need the big picture | api **or** media-pipeline, development |
 | [api](./api.md) | integrating or extending HTTP/SSE | architecture (backref) |
-| [media-pipeline](./media-pipeline.md) | touching the audio path or codec | ../ideias.md, ../implementacao.md |
+| [media-pipeline](./media-pipeline.md) | touching the audio path or codec | architecture (backref), development |
 | [development](./development.md) | contributing code or tests | architecture |
 | [security](./security.md) | deploying or reviewing the threat model | read **before** exposing the port |
 
@@ -34,8 +32,7 @@ docs/README.md ──(index + MAP)──┐
         │                                               │      │  after [4]
         └──(new user path)──────────────────────────────┼──────┘  for SRTP status
                                                         ▼
-                              LIVING SOURCES (pt-BR, read-only for docs):
-                              ../ideias.md · ../implementacao.md
+                              PACKAGE REFERENCE (upstream, read-only for docs):
                               ../internal/voip/media/mlow/README.md
 ```
 
@@ -44,8 +41,8 @@ docs/README.md ──(index + MAP)──┐
 1. **User:** [getting-started] → [security] (before exposing beyond localhost) → done.
 2. **New contributor:** [getting-started] → [architecture] → [development] → pick a domain: [api] or [media-pipeline].
 3. **API integrator:** [architecture] → [api].
-4. **Media contributor:** [architecture] → [media-pipeline] → `ideias.md` + `implementacao.md`
-   (living backlog; date-stamped statuses in [media-pipeline] must be re-checked there, never re-decided here).
+4. **Media contributor:** [architecture] → [media-pipeline] → the cited code under
+   `internal/voip/media/` (date-stamped statuses in [media-pipeline] are code-verified, never re-decided here).
 
 ## Code map
 
@@ -61,6 +58,7 @@ docs/README.md ──(index + MAP)──┐
 | Call lifecycle orchestration | `internal/voip/call/` | architecture, media-pipeline |
 | Diagnostic ring buffer | `internal/voip/logbuf/` | api |
 | React client (Vite 7, React 19) | `client/` | getting-started, architecture, development |
+| Vanilla TypeScript SDK (npm package, built to `dist/` with tsup; consumed by `client/` as `file:../sdk`) | `sdk/` | development, api |
 
 ## Anti-duplication policy
 
@@ -68,5 +66,4 @@ docs/README.md ──(index + MAP)──┐
 - `internal/voip/media/mlow/README.md` is package-local upstream documentation —
   [media-pipeline](./media-pipeline.md) links it, never copies it.
 - Anything asserted here must be traceable to code, CI, or the root README.
-  Plan-file statuses (`ideias.md` / `implementacao.md`) are quoted **with the file as
-  source of truth** — if the file changes, the doc follows.
+  Status tables are code-verified — if the code changes, the doc follows.

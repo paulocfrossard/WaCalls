@@ -2,6 +2,7 @@ package main
 
 import (
 	"log/slog"
+	"sync"
 	"sync/atomic"
 
 	"wacalls/internal/voip/logbuf"
@@ -35,9 +36,47 @@ type Bridge struct {
 	downlinkCounter atomic.Uint64
 
 	// OnBrowserPCM is invoked with decoded 16 kHz mono PCM captured from the browser mic.
-	OnBrowserPCM func(pcm []float32)
 	// OnTerminalICE fires when the peer connection fails or closes.
-	OnTerminalICE func()
+	// Guarded by cbMu: setBridge detaches them while pion/data-channel
+	// goroutines may still be reading, so both must be swapped under a lock.
+	cbMu          sync.RWMutex
+	onBrowserPCM  func(pcm []float32)
+	onTerminalICE func()
+}
+
+// SetOnBrowserPCM installs the browser-PCM callback.
+func (b *Bridge) SetOnBrowserPCM(fn func(pcm []float32)) {
+	b.cbMu.Lock()
+	b.onBrowserPCM = fn
+	b.cbMu.Unlock()
+}
+
+// SetOnTerminalICE installs the terminal-ICE callback.
+func (b *Bridge) SetOnTerminalICE(fn func()) {
+	b.cbMu.Lock()
+	b.onTerminalICE = fn
+	b.cbMu.Unlock()
+}
+
+// Detach drops both callbacks. Must run before closing a replaced bridge so
+// its ICE/PCM events cannot re-enter the call that now owns the callID.
+func (b *Bridge) Detach() {
+	b.cbMu.Lock()
+	b.onBrowserPCM = nil
+	b.onTerminalICE = nil
+	b.cbMu.Unlock()
+}
+
+func (b *Bridge) browserPCM() func([]float32) {
+	b.cbMu.RLock()
+	defer b.cbMu.RUnlock()
+	return b.onBrowserPCM
+}
+
+func (b *Bridge) terminalICE() func() {
+	b.cbMu.RLock()
+	defer b.cbMu.RUnlock()
+	return b.onTerminalICE
 }
 
 // SetCallID records the call this bridge belongs to for debug-log events.
@@ -56,8 +95,34 @@ func NewBridge(offerSDP string, log *slog.Logger) (*Bridge, string, error) {
 			return
 		}
 		br.dc.Store(dc)
+		// A clean browser teardown (tab close / unload) closes the pcm
+		// channel in seconds — noticing here beats waiting for the ICE
+		// disconnected/failed timeouts (~30s) to arm the grace window.
+		// Detach() nils onTerminalICE first, so our own Close is a no-op.
+		dc.OnClose(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					logbuf.LogEvent("bridge", logbuf.LevelError, "panic in dc close callback", map[string]any{
+						"call_id": br.callID, "panic": r,
+					})
+				}
+			}()
+			if cb := br.terminalICE(); cb != nil {
+				cb()
+			}
+		})
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if cb := br.OnBrowserPCM; cb != nil && len(msg.Data) > 0 {
+			defer func() {
+				if r := recover(); r != nil {
+					logbuf.LogEvent("bridge", logbuf.LevelError, "panic in browser pcm callback", map[string]any{
+						"call_id": br.callID, "panic": r,
+					})
+				}
+			}()
+			// Read the callback through the thread-safe getter: setBridge
+			// detaches it (under cbMu) while pion may still be delivering here.
+			cb := br.browserPCM()
+			if cb != nil && len(msg.Data) > 0 {
 				// Debug logging is sampled (1 in debugSampleRate frames) to
 				// keep the mutex/rate-limiter off the per-frame media path.
 				if logbuf.Enabled() {
@@ -76,10 +141,17 @@ func NewBridge(offerSDP string, log *slog.Logger) (*Bridge, string, error) {
 	})
 
 	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
+		defer func() {
+			if r := recover(); r != nil {
+				logbuf.LogEvent("bridge", logbuf.LevelError, "panic in terminal ice callback", map[string]any{
+					"call_id": br.callID, "panic": r,
+				})
+			}
+		}()
 		log.Debug("browser ice state", "state", s.String())
 		if s == webrtc.ICEConnectionStateFailed || s == webrtc.ICEConnectionStateClosed {
-			if br.OnTerminalICE != nil {
-				br.OnTerminalICE()
+			if cb := br.terminalICE(); cb != nil {
+				cb()
 			}
 		}
 	})
@@ -111,12 +183,14 @@ func (b *Bridge) WritePCM(pcm []float32) error {
 		return nil
 	}
 	if logbuf.Enabled() {
-		// Sampled (1 in debugSampleRate frames) to keep RecordWritePCM,
-		// the rate-limiter mutex and the O(n) PCMStats off the media path.
+		// Feeds the 1s dup-detector: two WritePCM <50ms apart for the same
+		// callID (healthy cadence is ~60ms) = duplicated audio path. Fed every
+		// frame (2-arg signature) so the detector sees the real cadence.
+		logbuf.RecordWritePCM(b.callID, pcm)
+		// The heavier Allow/PCMStats/LogEvent path is sampled (1 in
+		// debugSampleRate frames) to keep its mutex and O(n) scan off the
+		// per-frame media path.
 		if n := b.downlinkCounter.Add(1); n%debugSampleRate == 0 {
-			// Feeds the 1s dup-detector: two WritePCM <50ms apart for the same
-			// callID (healthy cadence is ~60ms) = duplicated audio path.
-			logbuf.RecordWritePCM(b.callID)
 			// Rate-limited 5/s with samples + peak for correlation.
 			if logbuf.Allow("bridge-downlink:"+b.callID, 5) {
 				_, peak := logbuf.PCMStats(pcm)

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Loader2, PlusCircle } from "lucide-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Toaster } from "@/components/ui/sonner";
@@ -14,8 +14,16 @@ import { resetAllWiring } from "@/lib/wiring";
 import { useAuth, bootstrapAuth } from "@/stores/auth";
 import { useTheme } from "@/stores/theme";
 import { useUi } from "@/stores/ui";
-import { DebugPage } from "@/pages/DebugPage";
 import { LoginPage } from "@/pages/LoginPage";
+
+// Secondary views are code-split: they are not needed for the initial call
+// screen and keep the first-load bundle under the size budget.
+const DebugPage = lazy(() =>
+  import("@/pages/DebugPage").then((m) => ({ default: m.DebugPage })),
+);
+const SettingsPage = lazy(() =>
+  import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
 
 export const App = () => {
   const isAuthenticated = useAuth((s) => s.isAuthenticated);
@@ -49,6 +57,9 @@ export const App = () => {
   }, [booting, isAuthenticated]);
 
   const active = sessions.find((s) => s.id === activeId) ?? null;
+  // Both representations of "ready to call" are accepted: `paired` is the
+  // broker's explicit flag, `state === "open"` the legacy session state.
+  const activeReady = active ? active.paired || active.state === "open" : false;
 
   if (booting) {
     return (
@@ -68,7 +79,13 @@ export const App = () => {
         <>
           <AppShell>
             {view === "debug" ? (
-              <DebugPage />
+              <Suspense fallback={null}>
+                <DebugPage />
+              </Suspense>
+            ) : view === "settings" ? (
+              <Suspense fallback={null}>
+                <SettingsPage />
+              </Suspense>
             ) : sessions.length === 0 ? (
               <EmptyState
                 icon={<PlusCircle className="h-6 w-6" />}
@@ -78,7 +95,7 @@ export const App = () => {
             ) : active ? (
               <div className="space-y-6">
                 <SessionHeader session={active} />
-                {active.state === "open" ? <CallsPage sid={active.id} /> : <SessionPairing session={active} />}
+                {activeReady ? <CallsPage sid={active.id} /> : <SessionPairing session={active} />}
               </div>
             ) : (
               <EmptyState title="Select an account" description="Choose an account from the sidebar." />

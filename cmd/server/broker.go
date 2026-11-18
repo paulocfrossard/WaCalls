@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,6 +116,10 @@ type subscriber struct {
 	// reading only those three.
 	principal ssePrincipal
 
+	// sessions restricts this stream to the listed session IDs (main's
+	// per-connection ?sessions= scoping). nil means every session.
+	sessions map[string]bool
+
 	ch          chan []byte
 	done        chan struct{}
 	closeOnce   sync.Once
@@ -181,11 +187,63 @@ func (s *subscriber) matches(p ssePrincipal) bool {
 	return true
 }
 
+// wantsSession reports whether this subscriber is interested in sid.
+func (s *subscriber) wantsSession(sid string) bool {
+	if s.sessions == nil {
+		return true
+	}
+	return s.sessions[sid]
+}
+
+// wantsEvent applies main's per-event session/owner scoping. call-list is
+// handled separately by broadcastCallList (which also applies the principal
+// visibility filter).
+func (s *subscriber) wantsEvent(ev any) bool {
+	m, ok := ev.(map[string]any)
+	if !ok {
+		return true
+	}
+	if t, ok := m["type"].(string); ok && t == "call-list" {
+		return true
+	}
+	if sid, ok := m["sessionId"].(string); ok && sid != "" && !s.wantsSession(sid) {
+		return false
+	}
+	// incoming-claimed is a global claim notice: every operator on the session
+	// must clear its ringing entry, so it is exempt from the owner filter.
+	if t, ok := m["type"].(string); ok && t == "incoming-claimed" {
+		return true
+	}
+	// Owner-bearing events are only delivered to the owning client (empty
+	// clientID = anonymous LAN client, which sees everything by design).
+	if s.clientID != "" {
+		if own, ok := m["owner"].(string); ok && own != "" && own != s.clientID {
+			return false
+		}
+		if own, ok := m["owner"].(*string); ok && own != nil && *own != "" && *own != s.clientID {
+			return false
+		}
+	}
+	return true
+}
+
+// callKey identifies a call by session and call id. Two different sessions
+// must never share a slot (an inbound WhatsApp call id could in principle be
+// reused across accounts), so the composite key is the map key.
+type callKey struct {
+	sessionID string
+	callID    string
+}
+
 type Broker struct {
-	mu      sync.RWMutex
-	subs    map[*subscriber]struct{}
-	calls   map[string]*CallRecord
-	history []CallRecord
+	mu            sync.RWMutex
+	subs          map[*subscriber]struct{}
+	calls         map[callKey]*CallRecord
+	history       []CallRecord
+	maxTotalCalls int
+	totalActive   int
+	draining      bool
+	dropped       atomic.Int64
 
 	// pending holds in-flight owner reservations (ownerKey→callID, with "" for
 	// a call that has not been created yet). It closes the TOCTOU window
@@ -230,7 +288,7 @@ type Broker struct {
 func NewBroker() *Broker {
 	return &Broker{
 		subs:              map[*subscriber]struct{}{},
-		calls:             map[string]*CallRecord{},
+		calls:             map[callKey]*CallRecord{},
 		pending:           map[string]string{},
 		snapshotDirty:     true,
 		snapshotGen:       0,
@@ -239,10 +297,69 @@ func NewBroker() *Broker {
 	}
 }
 
-// Subscribe registers an SSE subscriber bound to the authenticated principal.
-// The caller owns the returned subscriber and must call unsubscribe exactly
-// once when the stream ends.
-func (b *Broker) Subscribe(clientID string, p ssePrincipal) *subscriber {
+// SetMaxTotalCalls sets the global admission cap (0 = unlimited).
+func (b *Broker) SetMaxTotalCalls(n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.maxTotalCalls = n
+}
+
+func (b *Broker) tryAdmit() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.draining {
+		return false
+	}
+	if b.maxTotalCalls > 0 && b.totalActive >= b.maxTotalCalls {
+		return false
+	}
+	b.totalActive++
+	return true
+}
+
+// SetDraining rejects new calls (used on shutdown so the drain window cannot
+// admit a call that will never be terminated).
+func (b *Broker) SetDraining(v bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.draining = v
+}
+
+// Draining reports whether the broker is shutting down and refusing new calls.
+func (b *Broker) Draining() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.draining
+}
+
+func (b *Broker) releaseAdmission() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.totalActive > 0 {
+		b.totalActive--
+	}
+}
+
+func (b *Broker) ActiveCallCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.totalActive
+}
+
+func (b *Broker) MaxTotalCalls() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.maxTotalCalls
+}
+
+// DroppedEvents counts SSE events dropped because a subscriber's buffer was
+// full (slow client). Exposed by /api/stats for observability.
+func (b *Broker) DroppedEvents() int64 { return b.dropped.Load() }
+
+// subscribeWithPrincipal is the shared subscribe path. Both the
+// principal-bound Subscribe (security) and the session-scoped subscribe
+// (main) funnel through it so a stream carries identity AND session scope.
+func (b *Broker) subscribeWithPrincipal(clientID string, p ssePrincipal, sessions []string) *subscriber {
 	s := &subscriber{
 		clientID:  clientID,
 		sessionID: p.sessionID,
@@ -252,16 +369,35 @@ func (b *Broker) Subscribe(clientID string, p ssePrincipal) *subscriber {
 		ch:        make(chan []byte, 128),
 		done:      make(chan struct{}),
 	}
+	if len(sessions) > 0 {
+		s.sessions = make(map[string]bool, len(sessions))
+		for _, sid := range sessions {
+			s.sessions[sid] = true
+		}
+	}
 	b.mu.Lock()
 	b.subs[s] = struct{}{}
 	b.mu.Unlock()
 	return s
 }
 
+// Subscribe registers an SSE subscriber bound to the authenticated principal.
+// The caller owns the returned subscriber and must call unsubscribe exactly
+// once when the stream ends.
+func (b *Broker) Subscribe(clientID string, p ssePrincipal) *subscriber {
+	return b.subscribeWithPrincipal(clientID, p, nil)
+}
+
+// subscribe is the session-scoped form retained from main. It opens a stream
+// with no authenticated principal (LAN-trust mode) restricted to sessions.
+func (b *Broker) subscribe(clientID string, sessions []string) *subscriber {
+	return b.subscribeWithPrincipal(clientID, ssePrincipal{}, sessions)
+}
+
 // unsubscribe removes s and closes its data channel. It is idempotent: if s is
 // already gone (e.g. removed by Revoke) it does nothing, so a revoked stream's
-// channel is never closed twice. close(s.ch) happens under b.mu so no
-// broadcast can race a send on it.
+// channel is never closed twice. closeCh is safe against a concurrent send
+// because sends go through trySend (sendMu/chClosed).
 func (b *Broker) unsubscribe(s *subscriber) {
 	b.mu.Lock()
 	if _, ok := b.subs[s]; ok {
@@ -335,10 +471,16 @@ func (b *Broker) revokeMatching(p ssePrincipal) {
 }
 
 func (b *Broker) broadcast(ev any) {
-	data, err := json.Marshal(ev)
-	if err != nil {
-		return
+	// call-list frames are filtered per subscriber (principal visibility,
+	// raw owner and session scope) in broadcastCallList, which also owns the
+	// single server-side Dispatcher delivery for that event.
+	if m, ok := ev.(map[string]any); ok {
+		if t, _ := m["type"].(string); t == "call-list" {
+			b.broadcastCallList()
+			return
+		}
 	}
+
 	if b.Dispatcher != nil {
 		if m, ok := ev.(map[string]any); ok {
 			if t, ok := m["type"].(string); ok {
@@ -346,6 +488,12 @@ func (b *Broker) broadcast(ev any) {
 			}
 		}
 	}
+
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+
 	// Snapshot the subscriber set under RLock and send outside it, so a slow
 	// or contended receiver never blocks Subscribe/unsubscribe/Revoke.
 	b.mu.RLock()
@@ -355,7 +503,11 @@ func (b *Broker) broadcast(ev any) {
 	}
 	b.mu.RUnlock()
 	for _, s := range subs {
+		if !s.wantsEvent(ev) {
+			continue
+		}
 		if !s.trySend(data) {
+			b.dropped.Add(1)
 			slog.Default().Warn("dropped broadcast frame", "subscriber", s.clientID)
 		}
 	}
@@ -382,12 +534,13 @@ func (b *Broker) emitSessionQR(sessionID, qr string) {
 func (b *Broker) upsertCall(r CallRecord) {
 	b.mu.Lock()
 	cp := r
+	key := callKey{r.SessionID, r.CallID}
 	// A state-change rebuild (session.wireCall) copies only the UI-facing
 	// Owner, so carry the principal-scoped bucket over instead of dropping it.
-	if prev, ok := b.calls[r.CallID]; ok && cp.ownerKey == "" && cp.Owner != nil {
+	if prev, ok := b.calls[key]; ok && cp.ownerKey == "" && cp.Owner != nil {
 		cp.ownerKey = prev.ownerKey
 	}
-	b.calls[r.CallID] = &cp
+	b.calls[key] = &cp
 	b.mu.Unlock()
 	b.broadcastCallList()
 	b.broadcast(map[string]any{
@@ -396,15 +549,29 @@ func (b *Broker) upsertCall(r CallRecord) {
 	})
 }
 
-func (b *Broker) getCall(id string) (*CallRecord, bool) {
+// getCall looks up a call. Two forms are accepted for merge compatibility:
+//   - getCall(sessionID, callID): the precise composite-key lookup;
+//   - getCall(callID): a lookup by call id alone (first matching session).
+func (b *Broker) getCall(args ...string) (*CallRecord, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	c, ok := b.calls[id]
-	if !ok {
-		return nil, false
+	if len(args) >= 2 {
+		c, ok := b.calls[callKey{args[0], args[1]}]
+		if !ok {
+			return nil, false
+		}
+		cp := *c
+		return &cp, true
 	}
-	cp := *c
-	return &cp, true
+	if len(args) == 1 {
+		for _, c := range b.calls {
+			if c.CallID == args[0] {
+				cp := *c
+				return &cp, true
+			}
+		}
+	}
+	return nil, false
 }
 
 // ReserveOwner atomically reserves the conflict bucket ownerKey for callID.
@@ -423,8 +590,8 @@ func (b *Broker) ReserveOwner(ownerKey, callID string) bool {
 	if held, ok := b.pending[ownerKey]; ok && (callID == "" || held != callID) {
 		return false
 	}
-	for id, c := range b.calls {
-		if id != callID && c.Status != StatusEnded && c.conflictKey() == ownerKey {
+	for k, c := range b.calls {
+		if k.callID != callID && c.Status != StatusEnded && c.conflictKey() == ownerKey {
 			return false
 		}
 	}
@@ -447,58 +614,129 @@ func (b *Broker) ReleaseOwner(ownerKey, callID string) {
 }
 
 // setOwner claims a call for owner (the UI-facing client id) and records the
-// principal-scoped bucket used by ownerActiveCall. It refuses to overwrite a
-// call already claimed in a different bucket; the raw owner is updated only
-// when the bucket matches (or was empty). A successful claim also clears the
-// pending reservation for that bucket.
-func (b *Broker) setOwner(id, owner, ownerKey string) bool {
+// principal-scoped bucket used by ownerActiveCall. Two call shapes are
+// accepted, distinguished by whether the composite key exists:
+//   - (sessionID, callID, owner): main's scoped claim; leaves ownerKey intact;
+//   - (callID, owner, ownerKey): the principal-scoped claim, which refuses a
+//     cross-principal claim and clears the pending reservation on commit.
+func (b *Broker) setOwner(args ...string) bool {
+	if len(args) != 3 {
+		return false
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	c, ok := b.calls[id]
-	if !ok {
-		return false
+	if c, ok := b.calls[callKey{args[0], args[1]}]; ok {
+		// (sessionID, callID, owner) — scoped form from main.
+		owner := args[2]
+		if c.Owner != nil && *c.Owner != owner {
+			return false
+		}
+		c.Owner = &owner
+		if c.ownerKey != "" {
+			if held, ok := b.pending[c.ownerKey]; ok && (held == "" || held == args[1]) {
+				delete(b.pending, c.ownerKey)
+			}
+		}
+		return true
 	}
-	if c.ownerKey != "" && c.ownerKey != ownerKey {
-		return false
+	// (callID, owner, ownerKey) — principal-scoped form from security.
+	id, owner, ownerKey := args[0], args[1], args[2]
+	for k, c := range b.calls {
+		if k.callID != id {
+			continue
+		}
+		if c.ownerKey != "" && c.ownerKey != ownerKey {
+			return false
+		}
+		c.Owner = &owner
+		c.ownerKey = ownerKey
+		if held, ok := b.pending[ownerKey]; ok && (held == "" || held == id) {
+			delete(b.pending, ownerKey)
+		}
+		return true
 	}
-	c.Owner = &owner
-	c.ownerKey = ownerKey
-	if held, ok := b.pending[ownerKey]; ok && (held == "" || held == id) {
-		delete(b.pending, ownerKey)
-	}
-	return true
+	return false
 }
 
-// ownerActiveCall reports the live call claimed by the given conflict bucket
-// (see ownerKey on the server), or "" when the operator is idle.
-func (b *Broker) ownerActiveCall(owner string) string {
+// isOwnerOrUnclaimed reports whether owner may act on id: either the call has
+// no owner yet, or it is already owned by owner. Unlike setOwner it does not
+// claim an unowned call, so only an existing owner (or a never-claimed call)
+// can reject/end it.
+func (b *Broker) isOwnerOrUnclaimed(sessionID, callID, owner string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	c, ok := b.calls[callKey{sessionID, callID}]
+	if !ok {
+		return true
+	}
+	if c.Owner == nil {
+		return true
+	}
+	return *c.Owner == owner
+}
+
+// ownerActiveCall reports the (sessionID, callID) of the live call claimed by
+// the given conflict bucket, or ok=false when the operator is idle. The bucket
+// is the principal-scoped ownerKey when known, falling back to the raw owner
+// for calls created without one.
+func (b *Broker) ownerActiveCall(owner string) (string, string, bool) {
 	if owner == "" {
-		return ""
+		return "", "", false
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for id, c := range b.calls {
+	for k, c := range b.calls {
 		if c.Owner != nil && c.Status != StatusEnded && c.conflictKey() == owner {
-			return id
+			return k.sessionID, k.callID, true
 		}
 	}
-	return ""
+	return "", "", false
+}
+
+// ownerActiveCallKey is the single-result form of ownerActiveCall: it returns
+// only the call ID for callers that just need "is this operator busy?" and do
+// not need the session. Kept as a convenience for legacy callers.
+func (b *Broker) ownerActiveCallKey(owner string) string {
+	_, callID, _ := b.ownerActiveCall(owner)
+	return callID
 }
 
 // callOwnerKey reports the conflict bucket currently recorded for a call.
 func (b *Broker) callOwnerKey(id string) (string, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	c, ok := b.calls[id]
-	if !ok || c == nil {
-		return "", false
+	for k, c := range b.calls {
+		if k.callID == id && c != nil {
+			return c.ownerKey, true
+		}
 	}
-	return c.ownerKey, true
+	return "", false
 }
 
-func (b *Broker) endCall(id, reason string) {
+// endCall terminates a call. It accepts (sessionID, callID, reason) or, for
+// compatibility, (callID, reason) — the latter searches all sessions for the
+// call id.
+func (b *Broker) endCall(args ...string) {
+	var sessionID, callID, reason string
+	switch len(args) {
+	case 3:
+		sessionID, callID, reason = args[0], args[1], args[2]
+	case 2:
+		callID, reason = args[0], args[1]
+	default:
+		return
+	}
 	b.mu.Lock()
-	c, ok := b.calls[id]
+	if len(args) == 2 {
+		for k := range b.calls {
+			if k.callID == callID {
+				sessionID = k.sessionID
+				break
+			}
+		}
+	}
+	key := callKey{sessionID, callID}
+	c, ok := b.calls[key]
 	if !ok {
 		b.mu.Unlock()
 		return
@@ -508,7 +746,7 @@ func (b *Broker) endCall(id, reason string) {
 	c.EndedAt = &now
 	c.EndReason = reason
 	ended := *c
-	delete(b.calls, id)
+	delete(b.calls, key)
 	b.history = append(b.history, ended)
 	if len(b.history) > 1000 {
 		trimmed := make([]CallRecord, 1000)
@@ -516,13 +754,13 @@ func (b *Broker) endCall(id, reason string) {
 		b.history = trimmed
 	}
 	owner := c.Owner
-	sessionID := c.SessionID
+	sid := c.SessionID
 	peer := ended.Peer
 	direction := ended.Direction
 	b.mu.Unlock()
 
 	b.broadcast(map[string]any{
-		"type": "call-ended", "sessionId": sessionID, "id": id, "owner": owner,
+		"type": "call-ended", "sessionId": sid, "id": callID, "owner": owner,
 		"peer": peer, "direction": direction, "reason": reason, "endedAt": now,
 	})
 	b.broadcastCallList()
@@ -530,53 +768,54 @@ func (b *Broker) endCall(id, reason string) {
 
 func (b *Broker) broadcastCallList() {
 	b.mu.RLock()
-	list := make([]CallRecord, 0, len(b.calls))
+	calls := make([]CallRecord, 0, len(b.calls))
 	for _, c := range b.calls {
-		list = append(list, *c)
+		calls = append(calls, *c)
 	}
 	subs := make([]*subscriber, 0, len(b.subs))
 	for s := range b.subs {
 		subs = append(subs, s)
 	}
 	b.mu.RUnlock()
-	// Webhooks get exactly ONE dispatch with the FULL list, same as before
-	// per-subscriber filtering landed: Dispatcher delivery is server-side, not
-	// bound to a browser principal, so visibility scoping does not apply to
-	// it (and dispatching per subscriber would multiply deliveries).
-	full, err := json.Marshal(map[string]any{"type": "call-list", "calls": list})
-	if err != nil {
-		return
-	}
+
+	// Webhooks get exactly ONE dispatch with the FULL list: Dispatcher
+	// delivery is server-side, not bound to a browser principal.
 	if b.Dispatcher != nil {
-		b.Dispatcher.Dispatch("call-list", map[string]any{"type": "call-list", "calls": list})
+		b.Dispatcher.Dispatch("call-list", map[string]any{"type": "call-list", "calls": calls})
 	}
+
 	// RESIDUAL (owner exposure): call-status and the session events still
-	// carry the raw Owner (UI client id) to every authenticated subscriber,
-	// not just the owning principal. That exposes an opaque identifier used
-	// for own-call detection, not a credential, so it cannot be replayed to
-	// claim a call (claims are authorized by ownerKey). Scoping those
-	// broadcasts per principal is deferred to a later change. call-list is
-	// now filtered per subscriber (canSeeCall).
-	//
-	// Sends happen outside b.mu (subs was snapshotted above) and go through
-	// trySend, preserving the sendMu/chClosed convention. Admin and
-	// auth-disabled subscribers reuse the shared marshaled bytes; everyone
-	// else gets one re-marshal of a filtered slice — worst case O(subs×calls).
+	// carry the raw Owner (UI client id) to every subscriber. That exposes an
+	// opaque identifier used for own-call detection, not a credential, so it
+	// cannot be replayed to claim a call (claims are authorized by ownerKey).
+	// call-list itself is filtered per subscriber below.
 	for _, s := range subs {
-		data := full
-		if !s.principal.authDisabled && s.principal.role != "admin" {
-			filtered := make([]CallRecord, 0, len(list))
-			for i := range list {
-				if canSeeCall(s.principal.role, s.principal.userID, s.principal.authDisabled, list[i].ownerKey) {
-					filtered = append(filtered, list[i])
-				}
-			}
-			data, err = json.Marshal(map[string]any{"type": "call-list", "calls": filtered})
-			if err != nil {
+		list := make([]CallRecord, 0, len(calls))
+		for _, c := range calls {
+			// Principal visibility (security): admin/auth-disabled see all,
+			// operators only their own principal bucket.
+			if !s.principal.authDisabled && s.principal.role != "admin" &&
+				!canSeeCall(s.principal.role, s.principal.userID, s.principal.authDisabled, c.ownerKey) {
 				continue
 			}
+			// Raw owner filter (main): hide other operators' calls. Admin and
+			// auth-disabled streams are exempt, matching their visibility.
+			if !s.principal.authDisabled && s.principal.role != "admin" &&
+				c.Owner != nil && s.clientID != "" && *c.Owner != s.clientID {
+				continue
+			}
+			// Session scoping (main's per-connection ?sessions=).
+			if !s.wantsSession(c.SessionID) {
+				continue
+			}
+			list = append(list, c)
+		}
+		data, err := json.Marshal(map[string]any{"type": "call-list", "calls": list})
+		if err != nil {
+			continue
 		}
 		if !s.trySend(data) {
+			b.dropped.Add(1)
 			slog.Default().Warn("dropped broadcast frame", "subscriber", s.clientID)
 		}
 	}
@@ -593,10 +832,10 @@ func (b *Broker) emitIncomingClaimed(sessionID, id, owner string) {
 }
 
 // historyRows returns up to limit ended-call rows (newest first), optionally
-// scoped to sessionID. visible, when non-nil, is applied during the scan
-// BEFORE the limit: a row failing the predicate consumes no slot, so callers
-// get up to limit *visible* rows. visible==nil disables the filter entirely.
-func (b *Broker) historyRows(sessionID string, limit int, visible func(*CallRecord) bool) []CallRecord {
+// scoped to sessionID. visible, when supplied and non-nil, is applied during
+// the scan BEFORE the limit: a row failing the predicate consumes no slot, so
+// callers get up to limit *visible* rows.
+func (b *Broker) historyRows(sessionID string, limit int, visible ...func(*CallRecord) bool) []CallRecord {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	rows := make([]CallRecord, 0, limit)
@@ -604,9 +843,9 @@ func (b *Broker) historyRows(sessionID string, limit int, visible func(*CallReco
 		if sessionID != "" && b.history[i].SessionID != sessionID {
 			continue
 		}
-		if visible != nil {
+		if len(visible) > 0 && visible[0] != nil {
 			rec := b.history[i]
-			if !visible(&rec) {
+			if !visible[0](&rec) {
 				continue
 			}
 		}
@@ -672,12 +911,12 @@ func (b *Broker) invalidateSnapshot() {
 	b.snapshotMu.Unlock()
 }
 
-// serveSSEWithPrincipal streams events for the authenticated principal p.
-//
-// The stream ends when the request is canceled, when the subscriber is revoked
-// (sub.done), or when a keepalive revalidation reports the principal invalid.
-// Revalidation is read-only: a transient lookup failure is tolerated for at
-// most maxTransientKeepalives consecutive ticks, then the stream is closed.
+// serveSSEWithPrincipal streams events for the authenticated principal p,
+// scoped to the sessions requested via ?sessions= (main). The stream ends when
+// the request is canceled, when the subscriber is revoked (sub.done), or when
+// a keepalive revalidation reports the principal invalid. Revalidation is
+// read-only: a transient lookup failure is tolerated for at most
+// maxTransientKeepalives consecutive ticks, then the stream is closed.
 func (b *Broker) serveSSEWithPrincipal(w http.ResponseWriter, r *http.Request, clientID string, p ssePrincipal) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -687,25 +926,43 @@ func (b *Broker) serveSSEWithPrincipal(w http.ResponseWriter, r *http.Request, c
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	sub := b.Subscribe(clientID, p)
+	var sessions []string
+	if v := r.URL.Query().Get("sessions"); v != "" {
+		for _, sid := range strings.Split(v, ",") {
+			sid = strings.TrimSpace(sid)
+			if sid != "" {
+				sessions = append(sessions, sid)
+			}
+		}
+	}
+
+	sub := b.subscribeWithPrincipal(clientID, p, sessions)
 	defer b.unsubscribe(sub)
 
 	if snap := b.Snapshot(); snap != nil {
 		for _, ev := range snap {
+			if !sub.wantsEvent(ev) {
+				continue
+			}
 			writeSSE(w, flusher, ev)
 		}
 	}
 	// Send the current call list only to this new subscriber instead of
 	// broadcasting to all subscribers (avoids O(subs) per connect). Scoped to
-	// the connecting principal's visibility (canSeeCall), under the same
-	// RLock as the copy.
+	// the connecting principal's visibility (canSeeCall) and to the requested
+	// sessions, under the same RLock as the copy.
 	b.mu.RLock()
 	list := make([]CallRecord, 0, len(b.calls))
 	for _, c := range b.calls {
-		if canSeeCall(sub.principal.role, sub.principal.userID, sub.principal.authDisabled, c.ownerKey) {
-			list = append(list, *c)
+		if !canSeeCall(p.role, p.userID, p.authDisabled, c.ownerKey) {
+			continue
 		}
+		if !sub.wantsSession(c.SessionID) {
+			continue
+		}
+		list = append(list, *c)
 	}
 	b.mu.RUnlock()
 	writeSSE(w, flusher, map[string]any{"type": "call-list", "calls": list})
@@ -765,6 +1022,13 @@ func (b *Broker) serveSSEWithPrincipal(w http.ResponseWriter, r *http.Request, c
 			flusher.Flush()
 		}
 	}
+}
+
+// serveSSE is the LAN-trust (auth-less) form retained from main. It opens a
+// session-scoped stream with no authenticated principal, so visibility
+// filtering is disabled.
+func (b *Broker) serveSSE(w http.ResponseWriter, r *http.Request, clientID string) {
+	b.serveSSEWithPrincipal(w, r, clientID, ssePrincipal{authDisabled: true})
 }
 
 func writeSSE(w http.ResponseWriter, f http.Flusher, ev any) {

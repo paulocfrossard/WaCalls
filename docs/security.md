@@ -180,8 +180,7 @@ hostname.
 8. Protect/backup `wacalls.db` as a secret; a leak = account takeover.
 9. Set `-webhook-allow-hosts` to the exact receiver hostname(s) if webhooks are used — otherwise an admin who registers a webhook can point it at internal/metadata targets.
 10. Re-check this doc against `auth.go`, `authapi.go`, `httpapi.go`, and `srtp.go` when
-    touching route auth or SRTP — the plan file (`implementacao.md` §1) tracks the SRTP
-    hardening history.
+    touching route auth or SRTP — git history records the SRTP hardening changes.
 
 ## What this doc does not claim
 

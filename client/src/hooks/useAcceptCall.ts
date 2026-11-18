@@ -1,9 +1,9 @@
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { SdkRequestError } from "wacalls-sdk";
-import { sdkClient } from "@/lib/sdk-client";
+import { sdkClient, sdkErrorCode } from "@/lib/sdk-client";
 import { notifySdkCallChanged } from "@/hooks/useSdkCall";
-import { clearIncoming } from "@/stores/calls";
+import { removeIncoming } from "@/stores/calls";
 
 export const useAcceptCall = () =>
   useMutation({
@@ -27,11 +27,20 @@ export const useAcceptCall = () =>
         throw err;
       }
       notifySdkCallChanged();
-      clearIncoming();
+      removeIncoming(vars.sid, vars.callId);
     },
-    onError: (e: Error) => {
+    onError: (e: Error, vars: { sid: string; callId: string }) => {
       if (e instanceof SdkRequestError && e.status === 409) {
-        clearIncoming();
+        // Whitelist-drop: only a known terminal code removes the ringing
+        // entry. operator_busy (and any unparsable/unknown body) keeps it —
+        // a stale entry self-heals via the owner-scoped call-list prune,
+        // while a wrongly dropped ring can never come back.
+        const code = sdkErrorCode(e);
+        if (code === "call_claimed" || code === "not_acceptable") {
+          removeIncoming(vars.sid, vars.callId);
+          return;
+        }
+        toast.error(code === "operator_busy" ? "You are already on a call" : e.message);
         return;
       }
       toast.error(e.message);

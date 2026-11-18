@@ -1,6 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { sdkClient } from "@/lib/sdk-client";
+import { SdkRequestError } from "wacalls-sdk";
+import { sdkClient, sdkErrorCode } from "@/lib/sdk-client";
 import { notifySdkCallChanged } from "@/hooks/useSdkCall";
 
 export const useStartCall = (sid: string) =>
@@ -11,9 +12,31 @@ export const useStartCall = (sid: string) =>
       notifySdkCallChanged();
     },
     onError: (e: Error) => {
-      const m = e.message;
-      if (m.includes("429")) toast.error("Limit reached: max concurrent calls.");
-      else if (m.includes("503")) toast.error("WhatsApp not paired.");
-      else toast.error(m);
+      // Classify on the HTTP status (the raw message embeds the whole
+      // "METHOD path status body" string, so substring matching is brittle).
+      if (e instanceof SdkRequestError) {
+        const code = sdkErrorCode(e);
+        if (e.status === 409) {
+          toast.error(
+            code === "call_claimed" ? "Call claimed by another client" : "You are already on a call",
+          );
+          return;
+        }
+        if (e.status === 429) {
+          toast.error(
+            code === "global_limit"
+              ? "Server call limit reached."
+              : code === "session_limit"
+                ? "Limit reached: max concurrent calls."
+                : "Rate limited — try again shortly.",
+          );
+          return;
+        }
+        if (e.status === 503) {
+          toast.error("WhatsApp not paired.");
+          return;
+        }
+      }
+      toast.error(e.message);
     },
   });

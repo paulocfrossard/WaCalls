@@ -46,6 +46,9 @@ HTTP with graceful shutdown.
 | `callregistry.go` / `callrouting.go` | Active call bookkeeping and routing |
 | `bridge.go` | WebRTC (pion) adapter: one data channel labeled **`pcm`**, Int16 LE PCM both ways |
 | `session.go` / `whatsapp.go` | Per-account whatsmeow connection and pairing |
+| `webhookstore.go` | Webhook registration persistence (`url` / `secret` / `events`) |
+| `webhook_worker.go` | Outbound delivery worker: 5-goroutine pool, 3 attempts, backoff 1s→5s, redirects not followed |
+| `callvisibility.go` | `ownerKey`-based per-principal visibility filter for history and call-list |
 
 Tests are co-located `*_test.go` in `package main` (bridge, db, sessionstore,
 callrouting, broker, sessionmanager, debuglogs, callregistry).
@@ -196,11 +199,16 @@ Imports use the `@/` alias → `client/src` (configured in `vite.config.ts`).
 - One goroutine model per call inside `CallManager`; the bridge pumps uplink/downlink
   over the data channel without the core knowing the transport (core only sees
   `[]float32` PCM).
-- Per-session call limit enforced at the HTTP layer (`-max-calls-per-session`, default 8).
+- Per-session call limit (`-max-calls-per-session`, default 8) and a global cap
+  (`-max-total-calls`, default 0 = unlimited) are enforced at the HTTP/admission layer.
 - Single-account conflict: a second start/accept from the same authenticated account is
   refused (409) whatever the `X-Client-Id` — the bucket is `user:<userID>`, not a credential.
-- The SSE broker fans out per principal; clients reconnect with the same id to reduce
-  duplicate operator state.
+  In `-auth-disabled` mode the bucket falls back to `client:<clientID>` (or the peer IP when
+  no client id is supplied). `X-Client-Id` is advisory for UI identity only.
+- The SSE broker fans out per principal/subscriber; clients reconnect with the same id to
+  reduce duplicate operator state. `?sessions=a,b` scopes the stream, `call-list` is filtered
+  per owner, and `call-status`/`call-ended` are hidden from non-owners (`incoming`/
+  `incoming-claimed` stay visible so every operator can clear its ring).
 
 ## Where to go next
 
