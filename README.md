@@ -94,9 +94,14 @@ docker run -d \
   --log-opt max-size=50m --log-opt max-file=5 \
   -e GOGC=200 -e GOMEMLIMIT=3GiB \
   -v /var/lib/wacalls:/data \
-  caedpaulofrossard/wacalls:debian \
-  /wacalls -static /opt/client/dist -addr :6060 -db /data/wacalls.db -max-total-calls=16
+  caedpaulofrossard/wacalls:alpine-v1.1.5.1 \
+  /usr/local/bin/wacalls -static /app/client/dist -addr :6060 -db /data/wacalls.db -max-total-calls=16
 ```
+
+> **Auth:** `alpine-v1.1.5.1` é a imagem pré-auth em produção; o binário mais novo
+> usa tabela de usuários. Defina `WACALLS_ADMIN_PASSWORD` para criar o primeiro
+> admin (necessário apenas com a tabela vazia). `-auth-disabled` preserva o modo
+> legado sem login — inseguro, use somente em dev/isolado.
 
 - **Firewall:** the Go process binds OS-assigned ephemeral UDP ports for ICE;
   allow LAN → host on the ephemeral range and outbound UDP `3478` (WhatsApp

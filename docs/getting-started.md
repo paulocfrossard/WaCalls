@@ -83,14 +83,21 @@ one-time ticket obtained from `POST /api/auth/sse-ticket`.
 
 ```bash
 docker build -f Dockerfile.debian -t wacalls:debian .
+# WACALLS_ADMIN_PASSWORD is needed only on the first run with an empty users table
 docker run -p 8080:8080 -e WACALLS_ADMIN_PASSWORD='choose-a-strong-one' \
   -v wacalls-data:/data wacalls:debian
 ```
 
 The database is `/data/wacalls.db` inside the volume, and the process runs as uid
 **10001**, so a bind-mounted host directory must be writable by that UID
-(`chown 10001 <dir>` on the host). `WACALLS_ADMIN_PASSWORD` is required on the
-first run against an empty volume; the container aborts without it.
+(`chown 10001 <dir>` on the host). `WACALLS_ADMIN_PASSWORD` is required **only**
+when the users table is empty; once an admin exists the container starts without
+it (startup aborts only when the table is empty and the variable is unset).
+
+> `-auth-disabled` turns off `/api` authentication entirely. It preserves the
+> legacy pre-auth behavior for local development or isolated legacy setups and is
+> **insecure** — never use it on a LAN or internet-facing deployment. It does not
+> create an admin and is not a substitute for `WACALLS_ADMIN_PASSWORD`.
 
 ### Server flags (complete)
 
