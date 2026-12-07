@@ -51,3 +51,16 @@ quebra empírica não prevista neste gate; nesse caso registrar novo ADR antes d
 - Novo `FBCallEvent` cai no default do switch (`cmd/server/session.go:295-314`).
 - Contingência: fork de `tulir/whatsmeow` + `replace` se `go build ./...` falhar.
 - Publicação, canary e deploy permanecem SKIP até autorização humana explícita.
+
+## Status de rollout (07/12/2026)
+
+- PR #1 (`security` → `main`) **mesclado** em `592a26ff` em 07/12/2026; CI `go`,
+  `client` e `secrets` verde.
+- PR #2 (`feat/debug-error-digest`, Modo Erros) **aberto**, CI verde, **não mesclado**;
+  branches locais limpas.
+- whatsmeow permanece no pin `v0.0.0-20261202155347-f9f3b1a41006` — ainda o latest
+  upstream em 07/12/2026. Nenhuma atualização adicional desde a decisão.
+- Produção intacta em `caedpaulofrossard/wacalls:alpine-v1.1.5.1`, digest
+  `sha256:42080c064ab6...`; sem push, tag ou deploy.
+- A decisão permanece **SEM FORK** e a âncora continua sendo `alpine-v1.1.5.1`.
+- Publicação, canary e deploy continuam **SKIP** até autorização humana explícita.
