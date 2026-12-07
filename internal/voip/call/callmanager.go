@@ -225,7 +225,7 @@ func (m *CallManager) StartCall(ctx context.Context, callID string, peerJid type
 		}()
 	}
 
-	m.log.Info("call offer sent", "call_id", callID, "peer", resolved.String())
+	m.log.Info("call offer sent", "call_id", callID, "peer", maskJID(resolved.String()))
 	return nil
 }
 

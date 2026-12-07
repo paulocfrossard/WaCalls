@@ -29,7 +29,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		creator = peerJid.String()
 	}
 	if _, err := types.ParseJID(creator); err != nil {
-		m.log.Error("invalid call-creator in offer", "call_id", callID, "creator", creator, "err", err)
+		m.log.Error("invalid call-creator in offer", "call_id", callID, "creator", maskJID(truncateForLog(creator, 64)), "err", err)
 		return &CallError{"invalid call-creator"}
 	}
 	isVideo := hasChildTag(info.InnerNode, "video")
@@ -107,7 +107,7 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 	m.mu.Lock()
 	m.emitState()
 	m.mu.Unlock()
-	m.log.Info("incoming call", "call_id", callID, "peer", peerJid.String(), "video", isVideo, "relays", len(relays))
+	m.log.Info("incoming call", "call_id", callID, "peer", maskJID(peerJid.String()), "video", isVideo, "relays", len(relays))
 	return nil
 }
 
@@ -122,7 +122,7 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 	// must not swap acceptedByJid and rekey SRTP under an established media path.
 	if m.acceptedByJid != "" {
 		m.mu.Unlock()
-		m.log.Info("duplicate accept ignored", "accepted_by", m.acceptedByJid, "from", peerJid.String())
+		m.log.Info("duplicate accept ignored", "accepted_by", maskJID(m.acceptedByJid), "from", maskJID(peerJid.String()))
 		return
 	}
 	m.mu.Unlock()
@@ -146,7 +146,7 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 	// may have ended/cleared this call, between the guard above and here.
 	if m.acceptedByJid != "" {
 		m.mu.Unlock()
-		m.log.Info("duplicate accept ignored", "accepted_by", m.acceptedByJid, "from", peerJid.String())
+		m.log.Info("duplicate accept ignored", "accepted_by", maskJID(m.acceptedByJid), "from", maskJID(peerJid.String()))
 		return
 	}
 	if m.currentCall != call || call.IsEnded() {
@@ -182,7 +182,7 @@ func (m *CallManager) HandleCallAccept(ctx context.Context, node *waBinary.Node,
 		}
 	}
 
-	m.log.Info("remote accepted call", "call_id", call.CallID, "peer", peerJid.String(),
+	m.log.Info("remote accepted call", "call_id", call.CallID, "peer", maskJID(peerJid.String()),
 		"relay_connected", hasConn, "relay_endpoints", relayEndpointCount(relayData))
 
 	m.relay.ResendSubscriptions()
@@ -350,7 +350,7 @@ func (m *CallManager) HandleCallTerminate(node *waBinary.Node) {
 	// sameDeviceJID may hit the network (ResolveLIDForPN).
 	if acc != "" && sender != "" && !m.sameDeviceJID(sender, acc) {
 		m.log.Info("terminate from non-answering device ignored",
-			"call_id", call.CallID, "from", sender, "accepted_by", acc)
+			"call_id", call.CallID, "from", maskJID(sender), "accepted_by", maskJID(acc))
 		return
 	}
 

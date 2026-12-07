@@ -200,7 +200,7 @@ func (s *Session) onIncomingOffer(ctx context.Context, evt *events.CallOffer) {
 	if info := signaling.ExtractNodeInfo(node); info != nil {
 		key, err := signaling.DecryptCallKeyInNode(ctx, wa.NewSocket(s.client), info.InnerNode, evt.From)
 		if err != nil {
-			s.log.Error("offer call key undecryptable; rejecting call", "call_id", callID, "peer", evt.From.String(), "err", err)
+			s.log.Error("offer call key undecryptable; rejecting call", "call_id", callID, "peer", maskPeer(evt.From.String()), "err", err)
 			s.rejectOffer(ctx, node, evt.From)
 			return
 		}

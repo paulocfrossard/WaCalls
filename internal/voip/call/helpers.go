@@ -10,6 +10,38 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+// maskJID keeps only the last 4 characters of the user part of a JID/phone,
+// so debug logs stay diagnostic without leaking full numbers. The device
+// suffix is dropped and the domain is preserved. This mirrors maskPeer in
+// cmd/server/session.go (which call cannot import).
+func maskJID(p string) string {
+	at := strings.IndexByte(p, '@')
+	user := p
+	domain := ""
+	if at >= 0 {
+		user = p[:at]
+		domain = p[at:]
+	}
+	if c := strings.IndexByte(user, ':'); c >= 0 {
+		user = user[:c]
+	}
+	runes := []rune(user)
+	if len(runes) <= 4 {
+		return "****" + domain
+	}
+	return strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-4:]) + domain
+}
+
+// truncateForLog bounds attacker-controlled values before they are masked
+// and written to the log.
+func truncateForLog(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
+}
+
 func hasChildTag(n *waBinary.Node, tag string) bool {
 	for _, c := range wanode.NodeChildren(n) {
 		if c.Tag == tag {
