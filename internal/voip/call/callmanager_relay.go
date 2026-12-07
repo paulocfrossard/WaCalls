@@ -1,10 +1,23 @@
 package call
 
 import (
+	"net"
 	"time"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/transport"
 )
+
+// maxRelaysPerCall bounds the number of relay configs created from a single
+// stanza: each config owns a goroutine and a PeerConnection in ConfigureRelays.
+const maxRelaysPerCall = 12
+
+var cgnatRange = func() *net.IPNet {
+	_, n, err := net.ParseCIDR("100.64.0.0/10")
+	if err != nil {
+		panic("invalid CGNAT range: " + err.Error())
+	}
+	return n
+}()
 
 type RelayTransport interface {
 	SetSsrc(ssrc uint32)
@@ -57,14 +70,39 @@ func prioritizeFNA(endpoints []core.RelayEndpoint) []core.RelayEndpoint {
 	return out
 }
 
+// isPubliclyRoutableIP rejects addresses that must never be dialed from a
+// peer-controlled relay stanza (loopback, private, link-local, multicast,
+// unspecified and CGNAT space). Invalid IPs are rejected as well.
+func isPubliclyRoutableIP(s string) bool {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return false
+	}
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil && cgnatRange.Contains(v4) {
+		return false
+	}
+	return true
+}
+
 func buildRelayConfigs(endpoints []core.RelayEndpoint) []transport.RelayConfig {
 	seen := map[string]bool{}
 	var relays []transport.RelayConfig
 	for _, ep := range endpoints {
+		if len(relays) >= maxRelaysPerCall {
+			break
+		}
 		if ep.Protocol != 0 {
 			continue
 		}
 		if ep.Key == "" || ep.RawToken == nil {
+			continue
+		}
+		if !isPubliclyRoutableIP(ep.IP) {
 			continue
 		}
 		key := ep.IP

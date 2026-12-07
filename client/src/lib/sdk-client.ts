@@ -1,18 +1,45 @@
 import { SdkRequestError, WaCallsClient } from "wacalls-sdk";
 import { getClientId } from "@/lib/client-id";
+import { getToken, useAuth } from "@/stores/auth";
 import { useDevices } from "@/stores/devices";
-import { BASE_URL_STORAGE_KEY, resolveBaseUrl } from "@/lib/base";
+import { BASE_URL_STORAGE_KEY, resolveBaseUrl, withBase } from "@/lib/base";
 
 /**
  * The app's single WaCallsClient instance — sole owner of SSE, REST call
  * actions, WebRTC/media and the downlink <audio>. Base URL comes from
  * resolveBaseUrl() (in-memory session override (storage failure) →
- * localStorage → VITE_WACALLS_BASE_URL → "").
+ * localStorage → VITE_WACALLS_BASE_URL → "") and can be retargeted at runtime
+ * from the settings panel. The persisted client id is reused (X-Client-Id +
+ * SSE clientId).
+ *
+ * Auth is NOT read from build-time env: the session token lives in memory in
+ * the auth store and is pushed into the SDK for REST `Authorization: Bearer`.
+ * The SSE stream never carries the session token: it authenticates with a
+ * short-lived single-use ticket fetched per (re)connect, or the HttpOnly
+ * cookie when ticket acquisition fails.
  */
 export const sdkClient = new WaCallsClient({
   baseUrl: resolveBaseUrl(),
   clientId: getClientId(),
-  apiKey: import.meta.env.VITE_WACALLS_API_KEY ?? "",
+  // Ticket is the ONLY SSE credential: no apiKey is ever appended to the
+  // events URL (API keys stay REST-only). On failure the SDK falls back to the
+  // HttpOnly cookie with no query credential.
+  ticketProvider: async () => {
+    const r = await fetch(withBase("/api/auth/sse-ticket"), { method: "POST", credentials: "include" });
+    if (!r.ok) throw new Error("sse ticket");
+    return (await r.json()).ticket;
+  },
+});
+
+// Seed with the persisted token, then follow auth changes (login/logout).
+sdkClient.setToken(getToken());
+
+useAuth.subscribe((state, prev) => {
+  if (state.token === prev.token) return;
+  sdkClient.setToken(getToken());
+  // A fresh login must reopen the stream even if it was never opened (or was
+  // closed by a previous logout); connect() is idempotent.
+  if (getToken() !== null) sdkClient.connect();
 });
 
 export function reconfigureSdk(baseUrl: string): void {

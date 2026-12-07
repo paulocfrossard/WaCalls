@@ -46,23 +46,36 @@ In local tests, it is possible to make one account number make N calls in parall
 
 ---
 
-## Docker 
-Simple version of the app in single docker file.
+## Docker
 
-Verions: Alpine and Debian
+Two flavours: [`Dockerfile.debian`](./Dockerfile.debian) and
+[`Dockerfile.alpine`](./Dockerfile.alpine). Both are multi-stage:
+
+- **Node 22** builds the SDK, then the SPA, with `npm ci`.
+- **Go 1.27** builds a static binary (`CGO_ENABLED=0 -trimpath -buildvcs=false
+  -ldflags="-s -w"`).
+- **Runtime** carries only the binary and `client/dist` — no Go, no Node, no
+  `node_modules`, no database.
 
 [![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/caedpaulofrossard/wacalls)
 
+> The prebuilt images on Docker Hub are **legacy — rebuild from source is recommended**.
 
-**Quick run:**
+**Build and run:**
 
 ```bash
-docker image pull caedpaulofrossard/wacalls:debian
-docker run -d -p 5176:8080 --name wecalls --restart=always caedpaulofrossard/wacalls:debian
-firefox 0.0.0.0:5176
+docker run -d -p 5176:8080 --name wacalls --restart=always \
+  -v wacalls-data:/data caedpaulofrossard/wacalls:alpine-v1.1.0
+firefox http://localhost:5176
 ```
 
-Done!
+The container runs as uid **10001** (non-root). The SQLite database lives at
+`/data/wacalls.db` inside the named volume, so removing the container keeps paired
+sessions while removing the volume does not.
+
+> **Warning:** **Never build from a working directory that contains `wacalls.db`** —
+> that file holds the WhatsApp device credentials, and the image build would package
+> them. Build from `git archive HEAD` as shown above.
 
 ### Production deployment (hardened)
 
@@ -209,28 +222,33 @@ cd wacalls-go
 # Go dependencies
 go mod download
 
-# React client dependencies
-cd client && npm install && cd ..
+# React client dependencies (client/package-lock.json is committed → use npm ci)
+cd client && npm ci && cd ..
 ```
 
 ### Run
 
 ```bash
-go run ./cmd/server -addr :8080          # add -debug for verbose logs
+WACALLS_ADMIN_PASSWORD='choose-a-strong-one' go run ./cmd/server -addr :8080
+# add -debug for verbose logs
 ```
 
 Live audio works out of the box — the MLow codec is pure Go, so a plain build
 includes it. No build tags, no `CGO_ENABLED`, no DLLs.
 
-Open `http://localhost:8080`, click **New session**, and scan the QR shown in the browser
+Open `http://localhost:8080`, sign in at `/login`, click **New session**, and scan the QR shown in the browser
 (it is also printed in the terminal) with **WhatsApp → Linked devices**. Add more accounts
 the same way and switch between them in the sidebar.
+
+> **First boot:** the admin user (`-admin-user`, default `admin`) gets its password
+> from `WACALLS_ADMIN_PASSWORD`. It is **required** while the users table is empty:
+> startup aborts if it is unset. See `.env.example` for a copyable template.
 
 ### React client in dev mode
 
 ```bash
 # the Vite dev proxy targets :3001 — start the backend on that port
-go run ./cmd/server -addr :3001
+WACALLS_ADMIN_PASSWORD=changeme go run ./cmd/server -addr :3001   # only needed while users table is empty
 
 cd client
 npm run dev      # Vite on :5173, proxies /api → http://localhost:3001
@@ -240,7 +258,7 @@ For production, build the static client and serve it from the Go server:
 
 ```bash
 cd client && npm run build && cd ..
-go run ./cmd/server -static client/dist -addr :8080
+WACALLS_ADMIN_PASSWORD=changeme go run ./cmd/server -static client/dist -addr :8080
 ```
 
 ### Server flags
@@ -256,13 +274,30 @@ go run ./cmd/server -static client/dist -addr :8080
 | `-max-total-calls` | `0` | Max concurrent calls across all sessions (`0` = unlimited) |
 | `-srtp-auth` | `true` | Verify the SRTP HMAC tag on receive (`false` = legacy no-verify) |
 | `-webhook-allow-hosts` | `""` | Comma-separated hostnames webhooks may target (`""` = any host) |
+| `-admin-user` | `admin` | Bootstrap admin username (used only when the users table is empty) |
+| `-session-ttl` | `24h` | Auth session lifetime |
+| `-allowed-origins` | `$ALLOWED_ORIGINS` | Comma-separated CORS origins (`""` = allow any origin) |
+| `-cookie-secure` | `true` | Mark session cookies `Secure`; set `false` for plain-HTTP dev |
+| `-trust-proxy` | `false` | Honor `X-Forwarded-For` / `X-Forwarded-Proto` from a front proxy |
+| `-auth-disabled` | `false` | Disable auth on `/api` routes (insecure; dev only) |
+
+The admin bootstrap password is an environment variable (`WACALLS_ADMIN_PASSWORD`),
+not a flag, and is required for the first boot: with an empty users table and the
+variable unset, the server aborts at startup. See `.env.example`. The value is
+bcrypt-hashed at cost 12; bcrypt accepts at most 72 bytes.
 
 ---
 
 ## API
 
-All routes are session-scoped. Events stream over a single SSE channel, tagged with the
-originating `sessionId`.
+**The API requires login:** `POST /api/auth/login` sets the `HttpOnly`
+`wacalls_session` cookie and returns only `{expiresAt, user}` — no token in the body.
+Every other `/api` route authenticates with that cookie, or with an API key
+(`Authorization: Bearer` / `X-API-Key`) for scripts. The SSE stream uses a
+single-use `?ticket=` — see [the authentication section](./docs/api.md#authentication).
+
+All session routes are scoped to a session. Events stream over a single SSE channel,
+tagged with the originating `sessionId`.
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -309,9 +344,14 @@ cd client && npm run build    # client type-check + production build
 
 ## Security
 
-The API has **no authentication** — anyone with HTTP access can create accounts, place
-calls, and read history. **Run it only on a trusted LAN.** `wacalls.db` holds WhatsApp
-session credentials (secrets): **do not commit it** and keep it protected.
+The API **requires authentication** — the `HttpOnly` session cookie set by
+`POST /api/auth/login` (cookie-only for the browser) or an admin-issued API key for
+scripts; SSE uses a single-use ticket. Failed logins are limited to 10/min per
+IP+username, 30/min per IP, and 300/min globally, and cookies can be pinned with
+`-cookie-secure`/`-allowed-origins`. Even so, **run it only on a trusted LAN** and
+keep it behind a TLS reverse proxy for remote access. `wacalls.db` holds WhatsApp
+session credentials (secrets): **do not commit it** and keep it protected. Full
+posture: [docs/security](./docs/security.md).
 
 ---
 

@@ -10,6 +10,14 @@ import (
 	waBinary "go.mau.fi/whatsmeow/binary"
 )
 
+// Bounds for peer-controlled stanza data: without these, a single large frame
+// could create thousands of relays (goroutines + PeerConnections) or JIDs.
+const (
+	maxRelaysPerCall     = 12
+	maxRelayParticipants = 32
+	maxRelaySecretBytes  = 64
+)
+
 type ParsedRelayAck struct {
 	Relays          []core.RelayEndpoint
 	ParticipantJids []string
@@ -24,10 +32,11 @@ func ParseRelayFromAck(ackNode *waBinary.Node) ParsedRelayAck {
 	participantSeen := map[string]bool{}
 
 	addParticipant := func(jid string) {
-		if jid != "" && !participantSeen[jid] {
-			participantSeen[jid] = true
-			res.ParticipantJids = append(res.ParticipantJids, jid)
+		if jid == "" || len(res.ParticipantJids) >= maxRelayParticipants || participantSeen[jid] {
+			return
 		}
+		participantSeen[jid] = true
+		res.ParticipantJids = append(res.ParticipantJids, jid)
 	}
 
 	for _, child := range wanode.NodeChildren(ackNode) {
@@ -73,7 +82,7 @@ func ParseRelayFromAck(ackNode *waBinary.Node) ParsedRelayAck {
 			rc := rc
 			switch rc.Tag {
 			case "key":
-				if b := wanode.NodeBytes(&rc); b != nil {
+				if b := wanode.NodeBytes(&rc); b != nil && len(b) <= maxRelaySecretBytes {
 					relayKey = string(b)
 				}
 			case "hbh_key":
@@ -88,13 +97,13 @@ func ParseRelayFromAck(ackNode *waBinary.Node) ParsedRelayAck {
 					}
 				}
 			case "token":
-				if b := wanode.NodeBytes(&rc); b != nil {
+				if b := wanode.NodeBytes(&rc); b != nil && len(b) <= maxRelaySecretBytes {
 					id := attrStringOr(rc.Attrs, "id", "0")
 					tokens[id] = base64.StdEncoding.EncodeToString(b)
 					rawTokens[id] = b
 				}
 			case "auth_token":
-				if b := wanode.NodeBytes(&rc); b != nil {
+				if b := wanode.NodeBytes(&rc); b != nil && len(b) <= maxRelaySecretBytes {
 					id := attrStringOr(rc.Attrs, "id", "0")
 					authTokens[id] = base64.StdEncoding.EncodeToString(b)
 					rawAuthTokens[id] = b
@@ -104,7 +113,7 @@ func ParseRelayFromAck(ackNode *waBinary.Node) ParsedRelayAck {
 
 		for _, rc := range relayContent {
 			rc := rc
-			if rc.Tag != "te2" {
+			if rc.Tag != "te2" || len(res.Relays) >= maxRelaysPerCall {
 				continue
 			}
 			addrBytes := wanode.NodeBytes(&rc)

@@ -4,8 +4,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +23,19 @@ import (
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	mux.HandleFunc("GET /api/auth/me", s.handleMe)
+	// Short-lived, single-use credential for EventSource (which cannot send
+	// headers); keeps long-lived session tokens out of URLs.
+	mux.HandleFunc("POST /api/auth/sse-ticket", s.handleSSETicket)
+
+	// API key management (admin only). Raw keys are only ever returned by the
+	// create call.
+	mux.HandleFunc("POST /api/auth/keys", s.requireRole("admin", s.handleApiKeyCreate))
+	mux.HandleFunc("GET /api/auth/keys", s.requireRole("admin", s.handleApiKeyList))
+	mux.HandleFunc("DELETE /api/auth/keys/{id}", s.requireRole("admin", s.handleApiKeyDelete))
 
 	mux.HandleFunc("GET /api/sessions", s.handleSessionList)
 	mux.HandleFunc("GET /api/sessions/{sid}", s.handleSessionGet)
@@ -35,34 +52,145 @@ func (s *server) routes() http.Handler {
 
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 
-	// Webhook management (outbound HTTP POST notifications). Same trust model
-	// as the rest of /api: no auth, LAN-facing. The payload itself is HMAC-
-	// signed so external receivers can verify authenticity — see docs/api.md.
-	mux.HandleFunc("POST /api/webhooks", s.handleWebhookCreate)
-	mux.HandleFunc("GET /api/webhooks", s.handleWebhookList)
-	mux.HandleFunc("DELETE /api/webhooks/{id}", s.handleWebhookDelete)
+	// Webhook management (outbound HTTP POST notifications). Requires auth;
+	// the payload itself is HMAC-signed so external receivers can verify
+	// authenticity — see docs/api.md.
+	mux.HandleFunc("POST /api/webhooks", s.requireRole("admin", s.handleWebhookCreate))
+	mux.HandleFunc("GET /api/webhooks", s.requireRole("admin", s.handleWebhookList))
+	mux.HandleFunc("DELETE /api/webhooks/{id}", s.requireRole("admin", s.handleWebhookDelete))
+
+	// Debug log ring (fed by logbuf; toggle with -debug-log). Admin-only:
+	// the payload exposes call IDs, SSRCs and audio telemetry.
+	mux.HandleFunc("GET /api/debug/logs", s.requireRole("admin", s.handleDebugLogs))
 
 	// Health/readiness (no auth; LAN-facing). /healthz is liveness; /readyz
 	// reports active calls and relay readiness for orchestrators.
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
-	mux.HandleFunc("GET /api/debug/logs", s.handleDebugLogs)
 
 	if s.staticDir != "" {
 		if _, err := os.Stat(s.staticDir); err == nil {
-			mux.Handle("/", http.FileServer(http.Dir(s.staticDir)))
+			mux.Handle("/", s.spaHandler(s.staticDir))
 		}
 	}
-	return withCORS(mux)
+	return s.withCORS(s.authMiddleware(mux))
 }
 
-func withCORS(h http.Handler) http.Handler {
+// spaHandler serves the built client with history-API fallback:
+//
+//   - paths under /api/ are never static: unknown API routes get a JSON 404;
+//   - an existing file under dir is served as-is;
+//   - a missing path that has a file extension is a JSON 404 (no shell);
+//   - anything else is the SPA shell (index.html) for GET/HEAD;
+//   - other methods get 405.
+func (s *server) spaHandler(dir string) http.Handler {
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		root = dir
+	}
+	root = filepath.Clean(root)
+	index := filepath.Join(root, "index.html")
+
+	notFound := func(w http.ResponseWriter) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		// Authorization is accepted (and ignored by the LAN-trust server) so a
-		// client configured with VITE_WACALLS_API_KEY can preflight cross-origin.
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Client-Id, Authorization")
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			notFound(w)
+			return
+		}
+		// Reject Windows separator smuggling after URL-decoding: on Windows,
+		// "..\.." and percent-encoded "%5c" would otherwise reach the
+		// filesystem through filepath.FromSlash while path.Clean only knows
+		// about "/". Check the raw form too so double-encoded variants are
+		// refused as well.
+		decoded := r.URL.Path
+		if unescaped, uerr := url.PathUnescape(decoded); uerr == nil {
+			decoded = unescaped
+		}
+		if strings.ContainsRune(decoded, '\\') ||
+			strings.Contains(strings.ToLower(decoded), "%5c") ||
+			strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%5c") ||
+			strings.Contains(strings.ToLower(r.URL.RawPath), "%5c") {
+			notFound(w)
+			return
+		}
+		// Clean the request path before touching the filesystem so ".."
+		// segments cannot escape the static root.
+		rel := strings.TrimPrefix(path.Clean("/"+decoded), "/")
+		if rel != "" {
+			abs := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+			if !withinRoot(root, abs) {
+				notFound(w)
+				return
+			}
+			if serveStaticFile(w, r, abs) {
+				return
+			}
+		}
+		// A path that looks like a concrete asset (it has an extension) but did
+		// not resolve to a file is a missing asset, not a client-side route.
+		// Falling back to index.html would answer JS/CSS/image requests with
+		// HTML and hide the 404 from monitoring.
+		if rel != "" && filepath.Ext(rel) != "" {
+			notFound(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !serveStaticFile(w, r, index) {
+			notFound(w)
+		}
+	})
+}
+
+// withinRoot reports whether abs is root itself or lives underneath it. Both
+// paths are expected to be already cleaned.
+func withinRoot(root, abs string) bool {
+	if abs == root {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
+		prefix += string(os.PathSeparator)
+	}
+	return strings.HasPrefix(abs, prefix)
+}
+
+// serveStaticFile serves one already-resolved path, reporting whether it did.
+// It uses ServeContent (not ServeFile) so the response depends on the resolved
+// path rather than the raw request URL.
+func serveStaticFile(w http.ResponseWriter, r *http.Request, name string) bool {
+	f, err := os.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return false
+	}
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	return true
+}
+
+// withCORS sets CORS headers. With no configured origins it falls back to a
+// wildcard (dev); otherwise it echoes only allowlisted request origins.
+func (s *server) withCORS(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.allowedOrigins) == 0 {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin := r.Header.Get("Origin"); origin != "" && s.originAllowed(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Client-Id, Authorization, X-API-Key")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -70,6 +198,15 @@ func withCORS(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+func (s *server) originAllowed(origin string) bool {
+	for _, allowed := range s.allowedOrigins {
+		if strings.EqualFold(strings.TrimSuffix(allowed, "/"), strings.TrimSuffix(origin, "/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -85,6 +222,25 @@ func clientID(r *http.Request) string {
 	return r.URL.Query().Get("clientId")
 }
 
+// ownerKey returns the ownership bucket for call-claim operations. An
+// authenticated principal is identified solely by its userID, so a spoofed
+// X-Client-Id can never move the caller into another user's bucket. Callers
+// with no real principal — no auth info, or the synthetic -auth-disabled
+// principal (which shares one userID across every client) — fall back to the
+// client-supplied id, namespaced so it can never collide with a "user:" bucket.
+// When even that id is absent every such caller would share the single bucket
+// "client:", so fall back to the peer IP to keep them separated.
+func (s *server) ownerKey(r *http.Request) string {
+	if info, ok := authInfoFromContext(r.Context()); ok && info.userID != "" && info.method != "disabled" {
+		return "user:" + info.userID
+	}
+	cid := clientID(r)
+	if cid == "" {
+		cid = s.clientIP(r)
+	}
+	return "client:" + cid
+}
+
 func (s *server) sessionByID(w http.ResponseWriter, sid string) *Session {
 	sess, ok := s.sessions.Get(sid)
 	if !ok {
@@ -94,8 +250,26 @@ func (s *server) sessionByID(w http.ResponseWriter, sid string) *Session {
 	return sess
 }
 
+// handleEvents streams broker events over SSE. The authenticated principal is
+// attached to the stream so revocation can target it; when no principal is in
+// the context (auth-less server) the stream opens with an empty principal.
 func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	s.broker.serveSSE(w, r, clientID(r))
+	if s.broker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "broker unavailable"})
+		return
+	}
+	info, ok := authInfoFromContext(r.Context())
+	if !ok && s.auth != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	s.broker.serveSSEWithPrincipal(w, r, clientID(r), ssePrincipal{
+		sessionID:    info.sessionID,
+		keyID:        info.keyID,
+		userID:       info.userID,
+		role:         info.role,
+		authDisabled: s.authDisabled || info.method == "disabled" || s.auth == nil,
+	})
 }
 
 // handleWebhookCreate registers an outbound webhook endpoint.
@@ -197,10 +371,8 @@ func (s *server) handleWebhookDelete(w http.ResponseWriter, r *http.Request) {
 //
 // Poll with since=nextSeq to tail. limit is capped at 500 (default 100).
 //
-// SECURITY: like every /api route there is no authentication here (the whole
-// API relies on being unreachable outside the LAN). Exposing this port to the
-// internet leaks call IDs, SSRCs and audio-level telemetry to anyone — keep
-// the server on a trusted network or put it behind an authenticating proxy.
+// SECURITY: admin role required. The payload exposes call IDs, SSRCs and
+// audio-level telemetry, so keep the server on a trusted network as well.
 func (s *server) handleDebugLogs(w http.ResponseWriter, r *http.Request) {
 	since := int64(0)
 	if v := r.URL.Query().Get("since"); v != "" {
@@ -237,7 +409,10 @@ func (s *server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name string `json:"name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
 	name := strings.TrimSpace(body.Name)
 	if name == "" {
 		name = "Session"
@@ -247,28 +422,44 @@ func (s *server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
 func (s *server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
-	if err := s.sessions.Delete(r.Context(), r.PathValue("sid")); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	sid := r.PathValue("sid")
+	if s.sessionByID(w, sid) == nil {
+		return
+	}
+	if err := s.sessions.Delete(r.Context(), sid); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.sessions.Logout(r.Context(), r.PathValue("sid")); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	sid := r.PathValue("sid")
+	if s.sessionByID(w, sid) == nil {
+		return
+	}
+	if err := s.sessions.Logout(r.Context(), sid); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleSessionPair(w http.ResponseWriter, r *http.Request) {
-	if err := s.sessions.Pair(r.PathValue("sid")); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	sid := r.PathValue("sid")
+	if s.sessionByID(w, sid) == nil {
+		return
+	}
+	if err := s.sessions.Pair(sid); err != nil {
+		if strings.Contains(err.Error(), "already paired") {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		} else {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -306,12 +497,19 @@ func (s *server) handleEndCall(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"rows": s.broker.historyRows(sess.id, 50)})
+		info, _ := authInfoFromContext(r.Context())
+		authDisabled := s.authDisabled || info.method == "disabled" || s.auth == nil
+		writeJSON(w, http.StatusOK, map[string]any{"rows": s.broker.historyRows(sess.id, 50, func(c *CallRecord) bool {
+			return canSeeCall(info.role, info.userID, authDisabled, c.ownerKey)
+		})})
 	}
 }
 
 func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Request) {
-	if sess.client.Store.ID == nil {
+	sess.mu.Lock()
+	client := sess.client
+	sess.mu.Unlock()
+	if client.Store.ID == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "not paired"})
 		return
 	}
@@ -324,11 +522,26 @@ func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "phone required"})
 		return
 	}
-	owner := clientID(r)
-	if _, _, ok := s.broker.ownerActiveCall(owner); ok {
+	// ownerKey scopes the conflict bucket to the authenticated principal;
+	// recordOwner is what the SPA compares against its own client id.
+	ownerKey := s.ownerKey(r)
+	recordOwner := clientID(r)
+	// Reserve the bucket atomically before touching the session so two
+	// concurrent start requests for the same operator cannot both pass the
+	// "already on a call" check (TOCTOU). The empty callID marks a reservation
+	// for a call that does not exist yet; setOwner clears it once the call is
+	// registered. Every path that does not commit the claim — including an
+	// unexpected return or panic — releases the reservation via defer.
+	if !s.broker.ReserveOwner(ownerKey, "") {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			s.broker.ReleaseOwner(ownerKey, "")
+		}
+	}()
 	if max := s.sessions.maxCalls; max > 0 && sess.reg.count() >= max {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "max concurrent calls", "code": "session_limit"})
 		return
@@ -346,9 +559,16 @@ func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.broker.upsertCall(CallRecord{
-		SessionID: sess.id, CallID: callID, Owner: &owner, Direction: "outbound", Peer: peer.String(),
+		SessionID: sess.id, CallID: callID, Owner: &recordOwner, ownerKey: ownerKey,
+		Direction: "outbound", Peer: peer.String(),
 		StartedAt: time.Now().UnixMilli(), Status: StatusRinging,
 	})
+	// Commits the claim and releases the pending reservation for this bucket.
+	if !s.broker.setOwner(callID, recordOwner, ownerKey) {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to claim call"})
+		return
+	}
+	committed = true
 	writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": callID}})
 }
 
@@ -370,7 +590,10 @@ func (s *server) doWebRTC(sess *Session, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	owner := clientID(r)
-	if osid, oid, ok := s.broker.ownerActiveCall(owner); ok && !(osid == sess.id && oid == callID) {
+	// The busy check is principal-scoped (ownerKey) so a spoofed X-Client-Id
+	// cannot hide an operator's live call; the claim below keeps main's raw
+	// owner guard.
+	if osid, oid, ok := s.broker.ownerActiveCall(s.ownerKey(r)); ok && !(osid == sess.id && oid == callID) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
@@ -432,7 +655,12 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such call"})
 		return
 	}
-	owner := clientID(r)
+	// ownerKey scopes the conflict bucket to the authenticated principal;
+	// recordOwner is what the SPA compares against its own client id.
+	ownerKey := s.ownerKey(r)
+	recordOwner := clientID(r)
+	owner := recordOwner
+
 	// Only an inbound ringing call can be accepted. A stray accept for an
 	// outbound/live call must not claim or tear it down.
 	if !ac.cm.CanAcceptID(id) {
@@ -444,16 +672,28 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "call is not in an acceptable state", "code": "not_acceptable"})
 		return
 	}
-	if osid, oid, ok := s.broker.ownerActiveCall(owner); ok && !(osid == sess.id && oid == id) {
+
+	// Reserve the bucket atomically for this specific call before the
+	// ownership checks, closing the TOCTOU window between the check and the
+	// commit. The reservation is released by the deferred cleanup on every
+	// path that does not reach a successful setOwner, including panics.
+	if !s.broker.ReserveOwner(ownerKey, id) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
-	if !s.broker.setOwner(sess.id, id, owner) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "claimed by another client", "code": "call_claimed"})
+	committed := false
+	defer func() {
+		if !committed {
+			s.broker.ReleaseOwner(ownerKey, id)
+		}
+	}()
+	if osid, oid, ok := s.broker.ownerActiveCall(ownerKey); ok && !(osid == sess.id && oid == id) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "operator already on a call", "code": "operator_busy"})
 		return
 	}
-	s.broker.broadcastCallList()
-	s.broker.emitIncomingClaimed(sess.id, id, owner)
+	// Accept first, claim afterwards: committing the ownership before the
+	// call is actually accepted would leave the bucket held by a call that
+	// never got accepted when AcceptCall fails.
 	if err := ac.cm.AcceptCall(r.Context(), id); err != nil {
 		// AbortAccept is atomic: it rolls back only if the call is still
 		// ringing, so a concurrent accept that already won is never torn down.
@@ -474,6 +714,23 @@ func (s *server) doAccept(sess *Session, w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": id}})
 		return
 	}
+	if !s.broker.setOwner(id, recordOwner, ownerKey) {
+		// Compensation: the call was accepted but could not be claimed; end it
+		// so no accepted, unowned call lingers in the registry. When the call
+		// is already owned by a different bucket, ending it would tear down
+		// that bucket's live call — leave it untouched and just report the
+		// conflict.
+		if otherKey, ok := s.broker.callOwnerKey(id); !ok || otherKey == "" || otherKey == ownerKey {
+			_ = ac.cm.EndCall(r.Context(), core.EndCallReasonUserEnded)
+			sess.removeCall(id)
+			s.broker.endCall(id, string(core.EndCallReasonUserEnded))
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "claimed by another client"})
+		return
+	}
+	committed = true
+	s.broker.broadcastCallList()
+	s.broker.emitIncomingClaimed(sess.id, id, recordOwner)
 	writeJSON(w, http.StatusOK, map[string]any{"call": map[string]string{"callId": id}})
 }
 

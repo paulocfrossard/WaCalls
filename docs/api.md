@@ -6,13 +6,15 @@ the expanded contract for the `main` fork.
 
 > ## ⚠ Security posture
 >
-> **There is no authentication on any route** — including `/api/events`,
-> `/api/webhooks`, `/api/stats` and `/api/debug/logs`. `X-Client-Id` is an advisory
-> operator id, **not a credential** — it only enforces "one active call per operator"
-> and hides other operators' calls from the SSE/`call-list` view.
-> CORS is `Access-Control-Allow-Origin: *` (allowed headers: `Content-Type`,
-> `X-Client-Id`; allowed methods: `GET, POST, DELETE, OPTIONS`). The API relies
-> entirely on being unreachable outside a trusted LAN. See [security](./security.md).
+> **Every `/api/*` route requires authentication**, except `POST /api/auth/login`
+> and `POST /api/auth/logout`. Browser sessions authenticate with the `HttpOnly`
+> `wacalls_session` cookie set by login; API clients use an API key. The SSE stream
+> uses a short-lived one-time ticket (`?ticket=`) — see [Authentication](#authentication).
+> `X-Client-Id` remains an advisory operator id, **not a credential**. CORS allows
+> any origin by default (allowed headers: `Content-Type`, `X-Client-Id`; allowed
+> methods: `GET, POST, DELETE, OPTIONS`); restrict origins with `-allowed-origins`.
+> The API relies on being unreachable outside a trusted LAN. See
+> [security](./security.md).
 
 ## Conventions
 
@@ -22,12 +24,91 @@ the expanded contract for the `main` fork.
 - Bodies of `POST /calls/{id}/webrtc` and `POST /api/webhooks` are capped at **64 KiB**
   (`http.MaxBytesReader`); larger bodies fail parse with `400`.
 - All session-scoped routes use `{sid}` = session id from `GET /api/sessions`.
-  A `{sid}` that does not exist returns `404`.
-- Operator identity: header `X-Client-Id: <id>` or query `?clientId=<id>`. It is used
-  for the one-call-per-operator conflict (409) and for SSE owner scoping. Requests
-  without it are treated as an anonymous client: the SSE stream and `call-list` show
-  every call, but an anonymous request cannot accept/reject/end a call that a named
-  client has already claimed (409 `claimed by another client`).
+- A `{sid}` that does not exist returns `404`.
+- Operator identity: header `X-Client-Id: <id>` or query `?clientId=<id>` — advisory UI
+  and stream identity only. It is **not** the conflict key: call start/accept is bucketed
+  per authenticated user (`user:<userID>`), so an account holds one active
+  outgoing/accepted call across tabs and devices (`409` otherwise); in `-auth-disabled`
+  mode the bucket is `client:<clientID>`, falling back to the peer IP when no client id
+  is supplied. It is **not** a credential. Without a client id a request is treated as an
+  anonymous client: the SSE stream and `call-list` show every call, but an anonymous
+  request cannot accept/reject/end a call that a named client already claimed
+  (`409 claimed by another client`).
+
+## Authentication
+
+All routes below require a credential unless marked public. `POST /api/auth/login`
+and `POST /api/auth/logout` are public; every other `/api/*` route is protected by
+`authMiddleware` (`cmd/server/auth.go`).
+
+### Credential precedence
+
+Send **one** credential. For REST routes the server reads them in this order
+(`cmd/server/auth.go`):
+
+1. `Authorization: Bearer <session token or API key>` — tried as a session
+   token first, then as an API key. Login never returns a token, so the bundled
+   browser client uses the cookie instead.
+2. `X-API-Key: <key>` — an API key.
+3. Cookie `wacalls_session` — set by login, `HttpOnly`, `SameSite=Lax`,
+   `Secure` by default.
+
+The SSE route (`GET /api/events`) is the exception: `EventSource` cannot set
+headers, so callers exchange their credential for a single-use `?ticket=` first.
+See [Server-sent events](#server-sent-events).
+
+A present-but-malformed `Authorization` header is rejected with `401`; it does not
+fall through to a weaker source. No REST route accepts a credential in the query
+string, which keeps secrets out of access logs and `Referer` headers.
+
+### Browser vs. API-client logins
+
+- **Browser (SPA):** `POST /api/auth/login` sets the `HttpOnly`
+  `wacalls_session` cookie and returns the user/expiry only — **no token in the
+  body**. Every subsequent request authenticates with the cookie the browser sends
+  automatically.
+- **API clients / scripts:** create an API key as an admin (`POST /api/auth/keys`)
+  and send it in `Authorization: Bearer <key>` or `X-API-Key`. There is no bearer
+  session token to copy out of a login response.
+
+CSRF guard: a non-GET request authenticated **by the session cookie** (no header
+credential) that carries an `Origin` header must have an `Origin` matching the
+request host or a configured `-allowed-origins` entry; otherwise the server
+returns `403`. Requests without an `Origin` header, and requests authenticated by
+`Authorization`/`X-API-Key`, are not CSRF-checked.
+
+### Auth and key routes
+
+| Method | Path | Body | Success | Errors | Notes |
+|---|---|---|---|---|---|
+| `POST` | `/api/auth/login` | `{"username": "...", "password": "..."}` | `201` `{"expiresAt", "user": {"id", "username", "role"}}` | `400` malformed JSON, `401` invalid credentials, `429` rate limited, `503` auth not configured | sets the `HttpOnly` `wacalls_session` cookie; **no token in the body** |
+| `POST` | `/api/auth/logout` | — | `204` | — | **public**; revokes the session carried by the request when a credential is supplied, and always clears the cookie |
+| `GET` | `/api/auth/me` | — | `200` `{"user": {"id", "username", "role"}}` | `401` | resolves the current credential |
+| `POST` | `/api/auth/sse-ticket` | — | `201` `{"ticket": "<hex>", "expiresAt": <unix ms>}` | `401` | mints a **single-use, 60 s** SSE ticket for any valid credential; use it as `GET /api/events?ticket=…` |
+| `POST` | `/api/auth/keys` | `{"name": "..."}` | `201` `{"id", "name", "key", "prefix", "createdAt"}` | `400`, `403` | **admin only**; the raw `key` is shown **once** |
+| `GET` | `/api/auth/keys` | — | `200` key metadata | `403` | **admin only**; no raw keys, no hashes |
+| `DELETE` | `/api/auth/keys/{id}` | — | `204` | `403`, `404` | **admin only**; revokes the key |
+
+### Roles
+
+| Role | Can do |
+|---|---|
+| `admin` | API key management (`/api/auth/keys*`), webhook management (`/api/webhooks*`), and `GET /api/debug/logs`; everything an operator can do |
+| `operator` | Everything else |
+
+### Status semantics
+
+- `401` — no credential, malformed `Authorization`, an unknown/expired/revoked
+  key, or an unknown/expired/already-used SSE ticket.
+- `403` — authenticated but not allowed: insufficient role, or a cookie-only write
+  from a disallowed `Origin`.
+- `429` — **login only**: more than **10 failed attempts/min per `(IP, username)`**,
+  **30 attempts/min per IP**, or **300 attempts/min globally**. A successful login
+  clears its `(IP, username)` bucket and refunds one unit from the IP and global
+  counters; failed attempts are never refunded. Other routes are not rate-limited.
+
+`-auth-disabled` (dev only) bypasses the middleware with a synthetic `admin`
+principal — never use it on a shared network.
 
 ## Sessions
 
@@ -80,13 +161,21 @@ teardown clear the countdown immediately.
 
 ## Health & stats
 
-| Method | Path | Success | Notes |
-|---|---|---|---|
-| `GET` | `/healthz` | `200` `{"status": "ok"}` | liveness |
-| `GET` | `/readyz` | `200` `{"status":"ok","activeCalls":n,"maxTotal":n}` · `503` `{"status":"draining",...}` | readiness; returns **503 while the server is draining** (SIGTERM) so orchestrators stop new traffic |
-| `GET` | `/api/stats` | `200` `{activeCalls, maxTotal, goroutines, memoryBytes, sysBytes, gcPauseNs, openFds, droppedEvents}` | process/runtime snapshot. `openFds` is `-1` where `/proc` is unavailable; `droppedEvents` counts SSE events dropped because a subscriber buffer was full |
+| Method | Path | Success | Auth | Notes |
+|---|---|---|---|---|
+| `GET` | `/healthz` | `200` `{"status": "ok"}` | no auth (public) | liveness |
+| `GET` | `/readyz` | `200` `{"status":"ok","activeCalls":n,"maxTotal":n}` · `503` `{"status":"draining",...}` | no auth (public) | readiness; returns **503 while the server is draining** (SIGTERM) so orchestrators stop new traffic |
+| `GET` | `/api/stats` | `200` `{activeCalls, maxTotal, goroutines, memoryBytes, sysBytes, gcPauseNs, openFds, droppedEvents}` | requires auth (any valid credential) | process/runtime snapshot. `openFds` is `-1` where `/proc` is unavailable; `droppedEvents` counts SSE events dropped because a subscriber buffer was full |
 
-None of these require auth (LAN trust).
+`/healthz` and `/readyz` are public (LAN trust). `/api/stats` lives under `/api/` and therefore passes through `authMiddleware` like every other `/api/*` route — a credential is required, but no special role.
+
+Rows are scoped to the authenticated principal **before** the 50-record cap
+(`cmd/server/callvisibility.go`): `admin` (and `-auth-disabled`) receives every
+row for the session; an `operator` receives only rows whose `ownerKey` is
+`user:<ownUserID>` — other operators' rows and `client:<id>` / `client:<ip>`
+orphans are excluded, and an empty/unknown role fails closed. Filtering is
+server-side only: each row's `owner` (raw client id) is unchanged and
+`ownerKey` is never returned.
 
 ## Webhooks (outbound notifications)
 
@@ -100,9 +189,11 @@ connection required. Managed via `cmd/server/webhookstore.go` + `webhook_worker.
 | `GET` | `/api/webhooks` | — | `200` `{"webhooks": [{id, url, events, createdAt}]}` | `500` DB error | **`secret` is never returned** (write-only) |
 | `DELETE` | `/api/webhooks/{id}` | — | `204` | `404` unknown id, `500` DB error | removes the webhook |
 
-Same trust model as the rest of `/api`: no authentication on these routes
-(LAN-facing). The authenticity of the outbound payload itself is guaranteed by
-the HMAC signature (below), not by the management API.
+These routes are **`admin` only** (`requireRole("admin")`) on top of the same
+credential as the rest of `/api` (see [Authentication](#authentication));
+`-allowed-origins` and the CSRF rule apply
+too. The authenticity of the outbound payload itself is guaranteed by the HMAC
+signature (below), not by the management API.
 
 ### Event types eligible for webhooks
 
@@ -192,12 +283,37 @@ instead if you want the delivery retried.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/events` | One SSE channel for everything. Client id from `?clientId=` (the client uses this) or `X-Client-Id`. |
+| `POST` | `/api/auth/sse-ticket` | Exchange any valid credential for `{"ticket", "expiresAt"}`. Single-use, 60 s TTL. |
+| `GET` | `/api/events` | One SSE channel for everything. **Requires authentication** — a single-use `?ticket=` (preferred), or the `wacalls_session` cookie when no ticket is supplied. Client id from `?clientId=` (the client uses this) or `X-Client-Id`. |
+
+Because `EventSource` cannot send headers, the SSE stream is authenticated with a
+**one-time ticket** (or the session cookie when no ticket is supplied) — the
+ticket is the only query credential the server accepts:
+
+```
+POST /api/auth/sse-ticket     # with cookie, Bearer API key, or X-API-Key
+→ 201 {"ticket": "<hex>", "expiresAt": <unix ms>}
+
+GET /api/events?ticket=<hex>&clientId=<id>
+```
+
+Rules:
+
+- A ticket is **single-use** and expires after **60 s**. Reuse or expiry returns
+  `401`; fetch a fresh ticket for every (re)connect.
+- The ticket is scoped to `GET /api/events` and carries the identity and role of
+  the credential that minted it.
+- Session tokens and API keys are **never accepted in the URL**. The only query
+  credential is a ticket — short-lived and single-use precisely so a leaked URL is
+  not a durable credential.
+- The browser obtains the ticket with `credentials: "include"` (cookie login). A
+  script can mint one with its API key and pass the ticket to `EventSource`.
 
 Query parameters:
 
 | Param | Meaning |
 |---|---|
+| `ticket` | single-use, 60 s authentication ticket (see above); the only credential accepted in the URL |
 | `clientId` | operator id used for owner scoping (also settable via `X-Client-Id`) |
 | `sessions` | optional comma-separated session ids to scope the stream (e.g. `?sessions=s1,s2`). Omitted/empty = **all sessions**. |
 | `apiKey` | **accepted and ignored** (forward-compatible; `EventSource` cannot send headers). The REST counterpart is `Authorization: Bearer <apiKey>`. |
@@ -221,6 +337,13 @@ Call `status` values: `starting`, `ringing`, `connected`, `ended`
 `status: "ended"` — teardown arrives only as `call-ended` (history rows may
 still show `ended`).
 
+`call-list` is scoped per subscriber: the initial snapshot on connect and every
+subsequent broadcast are filtered server-side, so `admin` and `-auth-disabled`
+receive all active calls (including `client:<id>` / `client:<ip>` orphans) while
+an `operator` receives only calls bucketed `user:<ownUserID>`; an empty/unknown
+role fails closed. The row `owner` field stays the raw client id (UI "my call"
+check) and `ownerKey` is never serialized.
+
 Slow subscribers: each SSE subscriber has a 32-frame buffer; frames that do not fit
 are **dropped** (non-blocking send) and counted in `GET /api/stats` → `droppedEvents`.
 
@@ -228,7 +351,7 @@ are **dropped** (non-blocking send) and counted in `GET /api/stats` → `dropped
 
 | Method | Path | Success | Notes |
 |---|---|---|---|
-| `GET` | `/api/debug/logs` | `200` `{"events": [...], "nextSeq": N}` | Query: `since=<seq>` (default `0`), `limit` (default `100`, **cap `500`**). Tail with `since=nextSeq`. |
+| `GET` | `/api/debug/logs` | `200` `{"events": [...], "nextSeq": N}` | Query: `since=<seq>` (default `0`), `limit` (default `100`, **cap `500`**). Tail with `since=nextSeq`. Requires the `admin` role. |
 
 Event shape (`internal/voip/logbuf`): `{id, seq, ts, origin, source, level, msg, fields?, iso}`.
 Sources include `uplink-mic`, `uplink-frame`, `downlink-decode`, `session-audio`,
@@ -239,8 +362,15 @@ enable it explicitly to populate the ring).
 ## Static client
 
 `GET /` serves files from `-static` (default `client/dist`) **only if the directory
-exists**; otherwise that route is not registered. The dev UI (Vite on `:5173`) is not
-part of this API — it proxies `/api` to `:3001`.
+exists**; otherwise that route is not registered. For non-`/api` paths without a
+matching static file, the fallback distinguishes the two cases:
+
+- **Path has a file extension** (e.g. `/assets/app.js`) → `404`, so probes and
+  monitoring still see a missing asset instead of an HTML shell.
+- **Path is extensionless** (e.g. `/login`) → `index.html`, so the client router
+  handles it.
+
+The dev UI (Vite on `:5173`) is not part of this API — it proxies `/api` to `:3001`.
 
 ## Server flags that affect the API
 
@@ -256,14 +386,16 @@ part of this API — it proxies `/api` to `:3001`.
 
 ## Error / status quick reference
 
-- `200` — success with body (also idempotent accept retry and reject `{"status":"ok"}`)
-- `201` — webhook created
+- `200` — success with body (idempotent accept retry / reject `{"status":"ok"}`)
+- `201` — created (login, API key, session, webhook)
 - `204` — success, no body (delete/logout/pair/end call)
 - `400` — malformed request / invalid webhook URL/events / invalid `sdp_offer`
-- `404` — unknown session, or call not in this session
-- `409` — operator already on a call / call claimed by another client / call not in an acceptable state
-- `429` — per-session or global call limit exceeded
+- `401` — missing, malformed, expired, or revoked credential
+- `403` — authenticated but not allowed (role, or disallowed `Origin` on a cookie-only write)
+- `404` — unknown session, call (not in this session), webhook, or key
+- `409` — operator busy / call already claimed / call not in an acceptable state
+- `429` — session or global call limit exceeded, or too many login attempts (10/min per IP + username, 30/min per IP, 300/min global)
 - `500` — internal error (e.g. failed accept send, DB error)
-- `503` — session not paired; `/readyz` while draining
+- `503` — session not paired, auth not configured, or `/readyz` while draining
 
-There is **no rate limiting** on any route.
+Only the login route is rate-limited. Everything else relies on a valid credential.
