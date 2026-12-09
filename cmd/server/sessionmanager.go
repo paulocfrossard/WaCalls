@@ -271,7 +271,10 @@ func (m *SessionManager) Restore(ctx context.Context) error {
 }
 
 func (m *SessionManager) Create(name string) (string, error) {
-	id := newSessionID()
+	id, err := newSessionID()
+	if err != nil {
+		return "", err
+	}
 	if err := m.store.insert(m.appCtx, id, name); err != nil {
 		return "", err
 	}

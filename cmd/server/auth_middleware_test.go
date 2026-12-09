@@ -64,7 +64,7 @@ func seedAuthMwUser(t *testing.T, st *authStore, id, username, password, role st
 // revoke it. The caller already owns the raw token.
 func seedAuthMwSession(t *testing.T, st *authStore, userID, rawToken string, ttl time.Duration) string {
 	t.Helper()
-	id := newSessionID()
+	id := mustSessionID(t)
 	now := time.Now()
 	if err := st.insertSession(context.Background(), id, userID, sha256Hex(rawToken), now.UnixMilli(), now.Add(ttl).UnixMilli()); err != nil {
 		t.Fatalf("insert session: %v", err)
@@ -211,7 +211,7 @@ func TestAuthMiddlewareAPIKey(t *testing.T) {
 	s, st := newAuthMiddlewareTestServer(t)
 	seedAuthMwUser(t, st, "user-apikey", "bob", "pw-bob", "operator")
 	const rawKey = "wc_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	if err := st.insertApiKey(context.Background(), newSessionID(), "user-apikey", "ci", sha256Hex(rawKey), rawKey[:8], time.Now().UnixMilli()); err != nil {
+	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey", "ci", sha256Hex(rawKey), rawKey[:8], time.Now().UnixMilli()); err != nil {
 		t.Fatalf("insert api key: %v", err)
 	}
 	h := s.routes()
@@ -321,7 +321,7 @@ func TestAuthMiddlewareAPIKeyQueryRejected(t *testing.T) {
 	s, st := newAuthMiddlewareTestServer(t)
 	seedAuthMwUser(t, st, "user-apikey-query", "dave", "pw-dave", "operator")
 	const rawKey = "wc_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-	if err := st.insertApiKey(context.Background(), newSessionID(), "user-apikey-query", "ci", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli()); err != nil {
+	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey-query", "ci", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli()); err != nil {
 		t.Fatalf("insert api key: %v", err)
 	}
 	h := s.routes()

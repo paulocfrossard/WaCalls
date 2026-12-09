@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -32,9 +33,12 @@ func newWebhookStore(ctx context.Context, db *sql.DB) (*webhookStore, error) {
 }
 
 func (s *webhookStore) Create(ctx context.Context, url, secret string, events []string) (string, error) {
-	id := newSessionID()
+	id, err := newSessionID()
+	if err != nil {
+		return "", fmt.Errorf("webhookStore: Create: %w", err)
+	}
 	eventsCSV := strings.Join(events, ",")
-	_, err := s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO webhooks (id, url, secret, events, created_at) VALUES (?, ?, ?, ?, ?)`,
 		id, url, secret, eventsCSV, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {

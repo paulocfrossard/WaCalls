@@ -3,9 +3,53 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 )
+
+// mustSessionID is the test-facing companion of newSessionID: a failed RNG is
+// a hard test failure, never a zero/id collision silently used as a fixture.
+func mustSessionID(t testing.TB) string {
+	t.Helper()
+	id, err := newSessionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestNewSessionIDPropagatesRNGFailure pins that a broken entropy source never
+// produces a usable (zero-filled, predictable) identifier.
+func TestNewSessionIDPropagatesRNGFailure(t *testing.T) {
+	boom := errors.New("entropy unavailable")
+	orig := sessionIDRand
+	sessionIDRand = func([]byte) (int, error) { return 0, boom }
+	t.Cleanup(func() { sessionIDRand = orig })
+
+	id, err := newSessionID()
+	if !errors.Is(err, boom) {
+		t.Fatalf("newSessionID error = %v, want %v", err, boom)
+	}
+	if id != "" {
+		t.Fatalf("newSessionID returned %q on RNG failure, want empty string", id)
+	}
+
+	// Propagation: callers must surface the failure instead of persisting a
+	// zero-valued id. webhookStore.Create is one such caller.
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "rng_fail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st, err := newWebhookStore(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Create(context.Background(), "https://example.com/hook", "s", nil); !errors.Is(err, boom) {
+		t.Fatalf("webhookStore.Create error = %v, want wrapped %v", err, boom)
+	}
+}
 
 func TestSessionStoreRoundtrip(t *testing.T) {
 	ctx := context.Background()
@@ -21,7 +65,7 @@ func TestSessionStoreRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	id := newSessionID()
+	id := mustSessionID(t)
 	if len(id) != 32 {
 		t.Fatalf("session id should be 32 hex chars, got %d", len(id))
 	}
@@ -85,7 +129,7 @@ func TestSessionStoreMigrationIdempotent(t *testing.T) {
 
 	// Backfill: insert a row with jid set but ever_paired left at default 0,
 	// reopen the store, and assert the migration backfills ever_paired=1.
-	id := newSessionID()
+	id := mustSessionID(t)
 	if _, err := db.ExecContext(ctx, `INSERT INTO sessions (id, name, jid) VALUES (?, ?, ?)`, id, "backfill", "15551234567@s.whatsapp.net"); err != nil {
 		t.Fatal(err)
 	}

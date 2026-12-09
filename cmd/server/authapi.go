@@ -159,14 +159,28 @@ func (s *server) pruneLoginAttemptsLocked(now time.Time) {
 	}
 }
 
-// evictLoginAttemptsLocked keeps the map bounded by evicting the oldest window
-// whenever it grows past loginMaxEntries.
+// isProtectedLoginKey marks buckets shared by multiple clients. Evicting one
+// of these would silently reset a counter mid-window (an attacker spraying
+// distinct usernames could clear the per-IP budget and resume brute-forcing),
+// so only per-(IP,username) entries are eligible for eviction.
+func isProtectedLoginKey(key string) bool {
+	return key == "global" || strings.HasPrefix(key, "ip:")
+}
+
+// evictLoginAttemptsLocked keeps the per-username portion of the map bounded
+// by evicting its oldest window whenever the map grows past loginMaxEntries.
+// Shared buckets ("global" and "ip:*") are never evicted: they expire on their
+// own via pruneLoginAttemptsLocked and must keep their count for the full
+// window.
 func (s *server) evictLoginAttemptsLocked() {
 	for len(s.loginAttempts) > loginMaxEntries {
 		var oldestKey string
 		var oldest time.Time
 		found := false
 		for k, a := range s.loginAttempts {
+			if isProtectedLoginKey(k) {
+				continue
+			}
 			if a == nil {
 				delete(s.loginAttempts, k)
 				continue
@@ -267,7 +281,12 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	expiresAt := now.Add(ttl).UnixMilli()
-	sessionID := newSessionID()
+	sessionID, err := newSessionID()
+	if err != nil {
+		s.log.Error("login: session id generation failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
 	if err := s.auth.insertSession(r.Context(), sessionID, userID, sha256Hex(token), now.UnixMilli(), expiresAt); err != nil {
 		s.log.Error("login: session insert failed", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -513,7 +532,12 @@ func (s *server) handleApiKeyCreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
-	id := newSessionID()
+	id, err := newSessionID()
+	if err != nil {
+		s.log.Error("api key: id generation failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
 	prefix := raw[:apiKeyPrefixLen]
 	createdAt := time.Now().UnixMilli()
 	if err := s.auth.insertApiKey(r.Context(), id, userID, name, sha256Hex(raw), prefix, createdAt); err != nil {
