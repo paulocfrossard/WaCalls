@@ -47,6 +47,10 @@ type authInfo struct {
 	sessionID string // empty for API-key authentication
 	keyID     string // empty for session authentication
 	method    string // "session", "api_key" or "disabled"
+	// keySessionID is the session scope stamped on an API key at creation;
+	// NULL means a global legacy key. It is deliberately separate from
+	// sessionID, which controls SSE revocation of session tokens.
+	keySessionID sql.NullString
 	// keyPrefix is the stored prefix of the authenticating API key. It is the
 	// only key material safe to place in audit records and it is empty for
 	// session authentication.
@@ -343,7 +347,7 @@ func (s *server) authenticate(ctx context.Context, c requestCredentials) (authIn
 const apiKeyLastUsedIntervalMs int64 = 60_000
 
 func (s *server) apiKeyAuthenticate(ctx context.Context, rawKey string) (authInfo, bool, error) {
-	id, userID, username, role, keyPrefix, lastUsed, revoked, err := s.auth.getApiKeyAuthByHash(ctx, sha256Hex(rawKey))
+	id, userID, username, role, keyPrefix, lastUsed, revoked, keySessionID, err := s.auth.getApiKeyAuthByHash(ctx, sha256Hex(rawKey))
 	if errors.Is(err, sql.ErrNoRows) {
 		return authInfo{}, false, nil
 	}
@@ -360,7 +364,7 @@ func (s *server) apiKeyAuthenticate(ctx context.Context, rawKey string) (authInf
 	if !lastUsed.Valid || lastUsed.Int64 == 0 || now-lastUsed.Int64 > apiKeyLastUsedIntervalMs {
 		_ = s.auth.touchApiKeyLastUsed(ctx, id, now)
 	}
-	return authInfo{userID: userID, username: username, role: role, keyID: id, method: "api_key", keyPrefix: keyPrefix}, true, nil
+	return authInfo{userID: userID, username: username, role: role, keyID: id, method: "api_key", keyPrefix: keyPrefix, keySessionID: keySessionID}, true, nil
 }
 
 func sha256Hex(v string) string {

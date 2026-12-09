@@ -44,12 +44,32 @@ func newSessionStore(ctx context.Context, db *sql.DB) (*sessionStore, error) {
 	return &sessionStore{db: db}, nil
 }
 
-func columnExists(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
-	// Whitelist known (table, column) pairs instead of interpolating names.
-	if table != "sessions" || column != "ever_paired" {
+// columnQueryer is satisfied by *sql.DB, *sql.Conn and *sql.Tx. The API-key
+// migration reserves a single connection (the pool may be capped at one), so
+// its PRAGMA check must run on that very connection, not on the *sql.DB.
+type columnQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// allowedColumnPRAGMA whitelists (table, column) pairs and maps each to a
+// literal PRAGMA statement. Identifiers are never interpolated from caller
+// input: an unknown pair is rejected before any SQL reaches SQLite. Unknown
+// pairs keep the historical (false, nil) result rather than erroring.
+var allowedColumnPRAGMA = map[string]map[string]string{
+	"sessions": {
+		"ever_paired": `PRAGMA table_info(sessions)`,
+	},
+	"api_keys": {
+		"session_id": `PRAGMA table_info(api_keys)`,
+	},
+}
+
+func columnExists(ctx context.Context, q columnQueryer, table, column string) (bool, error) {
+	pragma, ok := allowedColumnPRAGMA[table][column]
+	if !ok {
 		return false, nil
 	}
-	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	rows, err := q.QueryContext(ctx, pragma)
 	if err != nil {
 		return false, err
 	}

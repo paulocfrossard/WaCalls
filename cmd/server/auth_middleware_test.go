@@ -211,7 +211,7 @@ func TestAuthMiddlewareAPIKey(t *testing.T) {
 	s, st := newAuthMiddlewareTestServer(t)
 	seedAuthMwUser(t, st, "user-apikey", "bob", "pw-bob", "operator")
 	const rawKey = "wc_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey", "ci", sha256Hex(rawKey), rawKey[:8], time.Now().UnixMilli()); err != nil {
+	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey", "ci", sha256Hex(rawKey), rawKey[:8], time.Now().UnixMilli(), nil); err != nil {
 		t.Fatalf("insert api key: %v", err)
 	}
 	h := s.routes()
@@ -321,7 +321,7 @@ func TestAuthMiddlewareAPIKeyQueryRejected(t *testing.T) {
 	s, st := newAuthMiddlewareTestServer(t)
 	seedAuthMwUser(t, st, "user-apikey-query", "dave", "pw-dave", "operator")
 	const rawKey = "wc_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
-	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey-query", "ci", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli()); err != nil {
+	if err := st.insertApiKey(context.Background(), mustSessionID(t), "user-apikey-query", "ci", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli(), nil); err != nil {
 		t.Fatalf("insert api key: %v", err)
 	}
 	h := s.routes()

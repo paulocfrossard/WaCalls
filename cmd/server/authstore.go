@@ -85,6 +85,11 @@ func newAuthStore(ctx context.Context, db *sql.DB, log *slog.Logger) (*authStore
 			return nil, fmt.Errorf("authstore: newAuthStore: %w", err)
 		}
 	}
+	// Session-scoped API keys. A failed migration is a hard startup failure:
+	// this binary must never serve traffic against a schema it cannot read.
+	if err := migrateAPIKeySessionID(ctx, db); err != nil {
+		return nil, fmt.Errorf("authstore: newAuthStore: %w", err)
+	}
 	// Unique indexes can fail on legacy databases that already contain
 	// duplicates. That is loud but not fatal: authentication still works
 	// without the index, and aborting startup would brick an upgrade.
@@ -100,6 +105,52 @@ func newAuthStore(ctx context.Context, db *sql.DB, log *slog.Logger) (*authStore
 		}
 	}
 	return &authStore{db: db}, nil
+}
+
+// migrateAPIKeySessionID adds api_keys.session_id and its partial index inside
+// ONE BEGIN IMMEDIATE transaction. The write lock makes concurrent boots
+// serialize: the winner adds the column, the losers then see it via PRAGMA and
+// skip the ALTER. Both statements are idempotent, and any failure is returned
+// (never logged-and-ignored) so startup fails explicitly.
+//
+// The PRAGMA check must use the reserved connection: openDB caps the pool at a
+// single connection, so calling columnExists with db here would block forever.
+func migrateAPIKeySessionID(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("authstore: migrate api_keys.session_id: reserve connection: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("authstore: migrate api_keys.session_id: begin immediate: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			// Fresh context: the caller's ctx may already be canceled.
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+
+	hasSessionID, err := columnExists(ctx, conn, "api_keys", "session_id")
+	if err != nil {
+		return fmt.Errorf("authstore: migrate api_keys.session_id: inspect: %w", err)
+	}
+	if !hasSessionID {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE api_keys ADD COLUMN session_id TEXT`); err != nil {
+			return fmt.Errorf("authstore: migrate api_keys.session_id: alter: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_api_keys_session ON api_keys(session_id) WHERE session_id IS NOT NULL`); err != nil {
+		return fmt.Errorf("authstore: migrate api_keys.session_id: index: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("authstore: migrate api_keys.session_id: commit: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // insertUserIfAbsent hashes password with bcrypt and inserts the user unless
@@ -136,10 +187,16 @@ func (s *authStore) getUserByUsername(ctx context.Context, username string) (id,
 	return id, passwordHash, role, nil
 }
 
-func (s *authStore) insertApiKey(ctx context.Context, id, userID, name, keyHash, keyPrefix string, createdAt int64) error {
+// insertApiKey stores a key. A nil sessionID means a global (legacy) key and
+// is stored as NULL; a non-nil value scopes the key to that session.
+func (s *authStore) insertApiKey(ctx context.Context, id, userID, name, keyHash, keyPrefix string, createdAt int64, sessionID *string) error {
+	var scope sql.NullString
+	if sessionID != nil {
+		scope = sql.NullString{String: *sessionID, Valid: true}
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		id, userID, name, keyHash, keyPrefix, createdAt)
+		`INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, created_at, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		id, userID, name, keyHash, keyPrefix, createdAt, scope)
 	if err != nil {
 		return fmt.Errorf("authstore: insertApiKey: %w", err)
 	}
@@ -360,19 +417,37 @@ func (s *authStore) deleteExpiredSessions(ctx context.Context) error {
 	return nil
 }
 
+// ApiKey is the authentication-facing view of one api_keys row. It never
+// carries key_hash: keyPrefix is the only key material safe for audit records.
+type ApiKey struct {
+	ID        string
+	UserID    string
+	Username  string
+	Role      string
+	KeyPrefix string
+	LastUsed  sql.NullInt64
+	Revoked   bool
+	// SessionID is the scope stamped on the key at creation. NULL means a
+	// global legacy key. It is NOT authInfo.sessionID, which drives SSE
+	// revocation of session tokens.
+	SessionID sql.NullString
+}
+
 // getApiKeyAuthByHash resolves an API key hash to its owning user, role and
 // stored prefix. lastUsed is NULL until the key authenticates for the first
-// time; callers use it to throttle the last_used write. The prefix is what
-// audit records use to identify the key without storing its hash.
-func (s *authStore) getApiKeyAuthByHash(ctx context.Context, keyHash string) (id, userID, username, role, keyPrefix string, lastUsed sql.NullInt64, revoked bool, err error) {
+// time; callers use it to throttle the last_used write. keySessionID propagates
+// the key's session scope (NULL for a global legacy key) to authInfo.
+func (s *authStore) getApiKeyAuthByHash(ctx context.Context, keyHash string) (id, userID, username, role, keyPrefix string, lastUsed sql.NullInt64, revoked bool, keySessionID sql.NullString, err error) {
+	var k ApiKey
 	var revokedInt int
 	err = s.db.QueryRowContext(ctx,
-		`SELECT k.id, k.user_id, u.username, u.role, k.key_prefix, k.last_used, k.revoked
+		`SELECT k.id, k.user_id, u.username, u.role, k.key_prefix, k.last_used, k.revoked, k.session_id
 		 FROM api_keys k JOIN users u ON u.id = k.user_id
 		 WHERE k.key_hash = ?`, keyHash).
-		Scan(&id, &userID, &username, &role, &keyPrefix, &lastUsed, &revokedInt)
+		Scan(&k.ID, &k.UserID, &k.Username, &k.Role, &k.KeyPrefix, &k.LastUsed, &revokedInt, &k.SessionID)
+	k.Revoked = revokedInt != 0
 	if err != nil {
-		return id, userID, username, role, keyPrefix, lastUsed, false, fmt.Errorf("authstore: getApiKeyAuthByHash: %w", err)
+		return k.ID, k.UserID, k.Username, k.Role, k.KeyPrefix, k.LastUsed, false, k.SessionID, fmt.Errorf("authstore: getApiKeyAuthByHash: %w", err)
 	}
-	return id, userID, username, role, keyPrefix, lastUsed, revokedInt != 0, nil
+	return k.ID, k.UserID, k.Username, k.Role, k.KeyPrefix, k.LastUsed, k.Revoked, k.SessionID, nil
 }
