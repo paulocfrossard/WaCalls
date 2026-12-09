@@ -25,7 +25,7 @@ cost 12 (`cmd/server/authstore.go`).
 
 | Surface | Exposure | Impact if reachable by an attacker |
 |---|---|---|
-| All `/api/*` routes | **Auth required** (`Authorization: Bearer <session token or API key>`, `X-API-Key`, or the `wacalls_session` HttpOnly cookie); login limited to 10 failed/min per `(IP, username)`, 30/min per IP, and 300/min globally; CORS `*` by default — restrict with `-allowed-origins` | With `operator` credentials: create/delete sessions (WhatsApp accounts), place/receive/end calls, read call history and peer numbers. With `admin`: also manage API keys and read diagnostics |
+| All `/api/*` routes | **Auth required** (`Authorization: Bearer <session token or API key>`, `X-API-Key`, or the `wacalls_session` HttpOnly cookie); login limited to 10 failed/min per `(IP, username)` and 30/min per source IP — there is no cross-client bucket, so one source cannot lock out other clients. Loopback aliases (`127.0.0.0/8`, `::1`) share one bucket when `-trust-proxy` is off. CORS allows any origin by default with `Access-Control-Allow-Origin: *` and **no** credentials; `-allowed-origins` sets an explicit allowlist (a literal `*` is treated as no allowlist) | With `operator` credentials: create/delete sessions (WhatsApp accounts), place/receive/end calls, read call history and peer numbers. With `admin`: also manage API keys and read diagnostics |
 | `GET /api/events` (SSE) | **Auth required**: a single-use `?ticket=` (60 s TTL) minted by `POST /api/auth/sse-ticket`, or the session cookie when no ticket is supplied (EventSource cannot set headers). A leaked URL is only briefly replayable | Real-time surveillance of session pairing, call lifecycle, peer metadata |
 | `POST/GET/DELETE /api/webhooks` | **Auth required, `admin` role only** (`requireRole("admin")`); an admin-registered URL still makes the server issue outbound requests | **Server-side request forgery (SSRF) egress**: the server sends signed POSTs to any http/https URL the caller supplies, including internal hosts (`http://10.x/...`), loopback services, and cloud metadata (`http://169.254.169.254/...`). Delivery is blind (no response body is echoed back), so this is a side-effect/egress vector, not an exfiltration channel — but it can trigger internal actions and, if the receiver echoes data elsewhere, aid pivoting |
 | `GET /api/debug/logs` | **Auth required, `admin` role only** (`-debug-log`, default `false` (`cmd/server/main.go:27`)) | Leak of call IDs, SSRCs, audio-level telemetry, ICE/DC states |
@@ -85,7 +85,15 @@ ticket** instead of a long-lived credential:
 A ticket in an access log is therefore a short-lived, already-consumed artifact,
 not a reusable session credential. The browser never puts the cookie value or an
 API key in a URL, and no query-string credential other than the ticket is accepted.
-Mitigate residual risk with a strict CSP, a short `-session-ttl`, and logout.
+A strict CSP is now emitted on every response (same-origin scripts/styles and
+`connect-src 'self'`, no inline scripts or plugins, `frame-ancestors 'none'`);
+combine it with a short `-session-ttl` and logout. Inline styles are allowed
+because the UI's Radix components attach style attributes at runtime. The
+client uses `fetch`/`EventSource`, not WebSockets, so no `ws:`/`wss:` source is
+granted. **When this server hosts the SPA**, the API base must be same-origin
+(`''` or a path prefix); a full cross-origin base is blocked by `connect-src`
+and should instead be used with the SPA hosted separately, where the page's
+own CSP governs.
 
 > **Plain-HTTP dev:** `Secure` cookies are not stored over `http://`. Start the
 > server with `-cookie-secure=false` when serving plain HTTP on a LAN address, or
@@ -96,6 +104,11 @@ Mitigate residual risk with a strict CSP, a short `-session-ttl`, and logout.
 `POST /api/auth/logout` is public and always clears the `wacalls_session` cookie.
 It revokes the presented session when a credential reaches the server — in the
 browser, the session cookie itself. Logout therefore works without a bearer token.
+Because the browser auto-attaches cookies, any logout that would revoke the
+session cookie is subject to the CSRF origin check: a foreign `Origin` gets 403.
+A real `Authorization: Bearer` logout stays exempt; `X-API-Key` and malformed
+Authorization headers are ignored by the logout handler and therefore do not
+opt the cookie out of the check. Credential-less logouts remain public no-ops.
 If the cookie was never stored (for example `Secure` over plain HTTP without
 `-cookie-secure=false`), logout can only clear a cookie the browser never had and
 the session stays valid until `-session-ttl` expires; use `-cookie-secure=false`
@@ -138,7 +151,9 @@ register `http://169.254.169.254/...` — webhook routes are `requireRole("admin
 so the exposure requires an admin account, not just any valid credential). DNS rebinding of an
 allowlisted hostname (resolving to an internal IP at delivery time) is out of
 scope — the worker does not resolve hosts, it only string-compares the
-hostname.
+hostname. The empty-allowlist default is deliberate and pinned by
+`cmd/server/webhook_ssrf_contract_test.go`; hardening an installation means
+setting `-webhook-allow-hosts`, not changing the validator.
 
 **Never point webhooks at cloud metadata IPs** (`169.254.169.254`,
 `fd00:ec2::254`) or untrusted internal services.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func authAPILogger() *slog.Logger {
@@ -270,6 +273,79 @@ func TestCookieAuthCSRFOriginGuard(t *testing.T) {
 	}
 }
 
+func TestLogoutCookieCSRFOriginGuard(t *testing.T) {
+	s, st := newAuthAPIServer(t)
+	seedAuthAPIUser(t, st, "user-logout-csrf", "alice", "pw", "admin")
+	h := s.routes()
+	cookie := loginCookie(t, h, "alice", "pw")
+	token := cookie.Value
+
+	logout := func(origin string, withCookie bool, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://console.test/api/auth/logout", nil)
+		if withCookie {
+			req.AddCookie(cookie)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	assertAlive := func(scenario string) {
+		meReq := httptest.NewRequest(http.MethodGet, "https://console.test/api/auth/me", nil)
+		meReq.Header.Set("Authorization", "Bearer "+token)
+		meRec := httptest.NewRecorder()
+		h.ServeHTTP(meRec, meReq)
+		if meRec.Code != http.StatusOK {
+			t.Fatalf("%s: session was revoked by a rejected logout: got %d", scenario, meRec.Code)
+		}
+	}
+
+	// Logout is a public route, but a browser auto-attaches the cookie. A
+	// cross-site POST must not revoke the victim's session.
+	if rec := logout("https://evil.example", true, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin cookie logout: got %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	assertAlive("plain cookie")
+
+	// Junk headers must not opt a cookie logout out of the gate: the handler
+	// ignores X-API-Key and malformed Authorization and still revokes the
+	// cookie, so the guard has to mirror that credential resolution.
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"X-API-Key", map[string]string{"X-API-Key": "junk"}},
+		{"Basic Authorization", map[string]string{"Authorization": "Basic YWxpY2U6cHc="}},
+		{"empty Bearer", map[string]string{"Authorization": "Bearer "}},
+	} {
+		if rec := logout("https://evil.example", true, tc.headers); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s + cookie, hostile Origin: got %d, want 403 (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		assertAlive(tc.name)
+	}
+
+	// A real Bearer token is not auto-attached and stays exempt.
+	if rec := logout("https://evil.example", false, map[string]string{"Authorization": "Bearer " + token}); rec.Code != http.StatusNoContent {
+		t.Fatalf("bearer logout with hostile Origin: got %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Same-origin cookie logout still works.
+	fresh := loginCookie(t, h, "alice", "pw")
+	req := httptest.NewRequest(http.MethodPost, "https://console.test/api/auth/logout", nil)
+	req.AddCookie(fresh)
+	req.Header.Set("Origin", "https://console.test")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("same-origin cookie logout: got %d, want 204 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
 func TestApiKeyRevokedByDelete(t *testing.T) {
 	s, st := newAuthAPIServer(t)
 	const adminToken = "revoke-key-admin-token"
@@ -351,6 +427,52 @@ func TestLoginRateLimit(t *testing.T) {
 	}
 }
 
+func TestLoginRateLimitIsPerSource(t *testing.T) {
+	s, st := newAuthAPIServer(t)
+	seedAuthAPIUser(t, st, "user-per-source", "alice", "right-password", "operator")
+	// The test drives 300 attempts in one window — the old shared "global"
+	// bucket limit. Use a cost-1 dummy hash for the unknown-username path so
+	// the runtime stays bounded; this only changes work factor, not behavior.
+	dummy, err := bcrypt.GenerateFromPassword([]byte("dummy"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("generate cheap dummy hash: %v", err)
+	}
+	s.dummyHash = dummy
+	h := s.routes()
+
+	postFrom := func(ip, username, password string) *httptest.ResponseRecorder {
+		body, err := json.Marshal(map[string]string{"username": username, "password": password})
+		if err != nil {
+			t.Fatalf("marshal login body: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = ip + ":1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Ten sources, each at its own 30/min IP limit, with rotating unknown
+	// usernames. That is 300 attempts in aggregate; a single shared bucket
+	// would answer the last one (and every later login) with 429 regardless
+	// of where it came from.
+	for i := 0; i < 10; i++ {
+		ip := fmt.Sprintf("203.0.113.%d", i+10)
+		for j := 0; j < loginMaxAttemptsPerIP; j++ {
+			rec := postFrom(ip, fmt.Sprintf("nobody-%d-%d", i, j), "wrong-password")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("source %s attempt %d: got %d, want 401 (body=%s)", ip, j+1, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// A different source with valid credentials is not blocked by the load.
+	if rec := postFrom("198.51.100.99", "alice", "right-password"); rec.Code != http.StatusCreated {
+		t.Fatalf("login from another source: got %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
 // loginAttemptCount reads the current count for a limiter key; a refunded (or
 // expired) bucket reads as zero.
 func loginAttemptCount(s *server, key string) int {
@@ -368,8 +490,8 @@ func TestLoginSuccessResetsRateLimit(t *testing.T) {
 	h := s.routes()
 
 	// A successful login settles its own reservation: it deletes the
-	// (ip,user) bucket and refunds the shared per-IP and global buckets, so the
-	// next attempt is not pre-charged.
+	// (ip,user) bucket and refunds the shared per-IP bucket, so the next
+	// attempt is not pre-charged.
 	rec := postAuthAPILogin(t, h, "alice", "right-password")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("login: got %d, want 201 (body=%s)", rec.Code, rec.Body.String())
@@ -378,7 +500,6 @@ func TestLoginSuccessResetsRateLimit(t *testing.T) {
 	probe := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	key := s.loginKey(probe, "alice")
 	ipKey := "ip:" + truncateBytes(s.clientIP(probe), loginMaxKeyIP)
-	globalKey := "global"
 
 	s.loginMu.Lock()
 	_, present := s.loginAttempts[key]
@@ -390,12 +511,12 @@ func TestLoginSuccessResetsRateLimit(t *testing.T) {
 	if present {
 		t.Fatalf("login limiter still has key %q after a successful login (count=%d)", key, count)
 	}
-	// The shared buckets bound total login work regardless of username, so a
-	// success refunds exactly the unit it reserved and leaves nothing behind.
-	for _, k := range []string{ipKey, globalKey} {
-		if n := loginAttemptCount(s, k); n != 0 {
-			t.Fatalf("shared login bucket %q = %d after a successful login, want 0", k, n)
-		}
+	// The shared per-IP bucket bounds total login work from one source
+	// regardless of username, so a success refunds exactly the unit it
+	// reserved and leaves nothing behind. There is no cross-client bucket:
+	// one source must never be able to lock out every other client.
+	if n := loginAttemptCount(s, ipKey); n != 0 {
+		t.Fatalf("shared login bucket %q = %d after a successful login, want 0", ipKey, n)
 	}
 
 	// Only failed attempts consume the shared buckets: one failure followed by

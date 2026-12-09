@@ -74,7 +74,27 @@ func (s *server) routes() http.Handler {
 			mux.Handle("/", s.spaHandler(s.staticDir))
 		}
 	}
-	return s.withCORS(s.authMiddleware(mux))
+	return s.withSecurityHeaders(s.withCORS(s.authMiddleware(mux)))
+}
+
+// cspHeader is a same-origin-only policy for the SPA and the API. Inline
+// styles are tolerated because Radix/React attach style attributes at runtime;
+// inline scripts, remote script hosts and plugins are not. The client uses
+// fetch and EventSource (no WebSockets), so connect-src needs only 'self'.
+// A full cross-origin API base must therefore be configured with the SPA
+// hosted outside this server, where the page's own CSP applies.
+const cspHeader = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; " +
+	"media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; " +
+	"base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+
+// withSecurityHeaders wraps every response, including CORS preflights, 404s
+// and auth failures, so no handler can omit the policy by accident.
+func (s *server) withSecurityHeaders(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", cspHeader)
+		h.ServeHTTP(w, r)
+	})
 }
 
 // spaHandler serves the built client with history-API fallback:
@@ -90,6 +110,12 @@ func (s *server) spaHandler(dir string) http.Handler {
 		root = dir
 	}
 	root = filepath.Clean(root)
+	// withinRoot below is lexical only. Resolve the trusted root once so a
+	// symlink inside staticDir cannot point a request at a file outside it.
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		resolvedRoot = root
+	}
 	index := filepath.Join(root, "index.html")
 
 	notFound := func(w http.ResponseWriter) {
@@ -126,6 +152,10 @@ func (s *server) spaHandler(dir string) http.Handler {
 				notFound(w)
 				return
 			}
+			if resolved, err := filepath.EvalSymlinks(abs); err == nil && !withinRoot(resolvedRoot, resolved) {
+				notFound(w)
+				return
+			}
 			if serveStaticFile(w, r, abs) {
 				return
 			}
@@ -141,6 +171,10 @@ func (s *server) spaHandler(dir string) http.Handler {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(index); err != nil || !withinRoot(resolvedRoot, resolved) {
+			notFound(w)
 			return
 		}
 		if !serveStaticFile(w, r, index) {
@@ -183,7 +217,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, name string) bool {
 // wildcard (dev); otherwise it echoes only allowlisted request origins.
 func (s *server) withCORS(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(s.allowedOrigins) == 0 {
+		if len(s.allowedOrigins) == 0 || s.wildcardOrigin() {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		} else if origin := r.Header.Get("Origin"); origin != "" && s.originAllowed(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -200,8 +234,24 @@ func (s *server) withCORS(h http.Handler) http.Handler {
 	})
 }
 
+// wildcardOrigin reports whether "*" was configured as an allowed origin.
+// parseOrigins already turns that into an empty allowlist on the CLI path, but
+// servers constructed directly (tests or embeddings) may pass it verbatim, so
+// check here too rather than echoing a literal "*" with credentials.
+func (s *server) wildcardOrigin() bool {
+	for _, allowed := range s.allowedOrigins {
+		if strings.TrimSpace(allowed) == "*" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *server) originAllowed(origin string) bool {
 	for _, allowed := range s.allowedOrigins {
+		if strings.TrimSpace(allowed) == "*" {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSuffix(allowed, "/"), strings.TrimSuffix(origin, "/")) {
 			return true
 		}

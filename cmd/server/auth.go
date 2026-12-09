@@ -124,6 +124,19 @@ func (s *server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if isPublicAuthPath(r) {
+			// Logout is public so a stale cookie can always be cleared, but a
+			// browser auto-attaches cookies on cross-site POSTs. Apply the same
+			// origin gate whenever the handler would consume that cookie; a
+			// real Bearer token is not auto-attached and stays exempt. A logout
+			// with no cookie is an idempotent no-op. Note that the handler
+			// ignores X-API-Key and malformed Authorization headers, so those
+			// must not be allowed to bypass this gate.
+			if r.URL.Path == "/api/auth/logout" && logoutUsesCookie(r) && !isSafeMethod(r.Method) {
+				if origin := r.Header.Get("Origin"); origin != "" && !s.csrfOriginAllowed(r, origin) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -562,25 +575,38 @@ func remoteIP(r *http.Request) string {
 }
 
 // clientIP returns the peer address, or the rightmost X-Forwarded-For hop when
-// the server is told to trust a front proxy.
+// the server is told to trust a front proxy. All loopback addresses collapse
+// to one logical key so aliases cannot mint fresh rate-limit buckets.
 //
 // Only the rightmost hop is trusted: it is the one the trusted proxy appended
 // to the header. Every hop to its left is client-supplied and therefore
 // untrusted — a client can send "X-Forwarded-For: 1.2.3.4" itself and a naive
 // leftmost read would let it spoof its source address (defeating per-IP rate
-// limiting and audit attribution).
+// limiting and audit attribution). The hop is selected first; normalization
+// then applies to the selected address.
 func (s *server) clientIP(r *http.Request) string {
+	ip := ""
 	if s.trustProxy {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			hops := strings.Split(xff, ",")
 			for i := len(hops) - 1; i >= 0; i-- {
 				if hop := strings.TrimSpace(hops[i]); hop != "" {
-					return hop
+					ip = hop
+					break
 				}
 			}
 		}
 	}
-	return remoteIP(r)
+	if ip == "" {
+		ip = remoteIP(r)
+	}
+	// 127.0.0.0/8 and ::1 are all loopback on Linux. Without this, 10.x.y.z
+	// aliases produce distinct RemoteAddr values and each gets a fresh
+	// (IP, user) and per-IP bucket.
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.IsLoopback() {
+		return "loopback"
+	}
+	return ip
 }
 
 // forwardedProto returns the first X-Forwarded-Proto hop, lowercased.

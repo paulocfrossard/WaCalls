@@ -49,3 +49,10 @@ debug.md
 
 # Go build artifact from `go build ./cmd/server/`
 /server
+
+# Local canary/audit artifacts — never commit or publish
+.canary.env
+/docker-file-test.yaml
+/reports/
+/log.md
+/memory.md

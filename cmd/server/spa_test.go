@@ -147,3 +147,43 @@ func TestSpaPathTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestSpaRejectsSymlinkEscape(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "static")
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatalf("mkdir static: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(spaTestIndex), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app.js"), []byte(spaTestAsset), 0o644); err != nil {
+		t.Fatalf("write app.js: %v", err)
+	}
+	// A symlink that points outside the root must never be served, even
+	// though its lexical path is inside it.
+	if err := os.WriteFile(filepath.Join(base, "secret.txt"), []byte(spaTestSecret), 0o600); err != nil {
+		t.Fatalf("write secret: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(base, "secret.txt"), filepath.Join(dir, "leak.txt")); err != nil {
+		t.Fatalf("symlink to outside: %v", err)
+	}
+	// Control: a symlink that stays inside the root is still a valid asset.
+	if err := os.Symlink(filepath.Join(dir, "assets", "app.js"), filepath.Join(dir, "alias.js")); err != nil {
+		t.Fatalf("symlink inside root: %v", err)
+	}
+
+	h := (&server{log: spaLogger(), staticDir: dir}).spaHandler(dir)
+	rec := spaGet(h, "/leak.txt")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /leak.txt (symlink escape): got %d, want 404 (body=%q)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), spaTestSecret) {
+		t.Fatalf("GET /leak.txt leaked the outside file: %q", rec.Body.String())
+	}
+
+	rec = spaGet(h, "/alias.js")
+	if rec.Code != http.StatusOK || rec.Body.String() != spaTestAsset {
+		t.Fatalf("GET /alias.js (internal symlink): got %d body %q, want 200 %q", rec.Code, rec.Body.String(), spaTestAsset)
+	}
+}
