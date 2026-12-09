@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ConfirmDialog } from "@/components/shared/ConfirmDialog";
+import { ApiSnippetButton } from "@/components/domain/session/ApiSnippetButton";
 import { setActiveSession, useSessions } from "@/stores/sessions";
 import { useUi } from "@/stores/ui";
 import { createSession, deleteSession } from "@/services/sessions";
@@ -70,6 +71,7 @@ export const Sidebar = ({ onNavigate }: { onNavigate?: () => void }) => {
               <p className="truncate font-medium">{s.name}</p>
               {s.jid && <p className="truncate text-xs text-muted-foreground">{s.jid.split("@")[0]}</p>}
             </div>
+            <ApiSnippetButton session={s} appearance="icon" />
             <button
               onClick={(e) => {
                 e.stopPropagation();

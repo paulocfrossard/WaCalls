@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  absoluteApiUrl,
   clearBaseUrl,
   normalizeBaseUrl,
   persistBaseUrl,
@@ -103,6 +104,31 @@ describe("withBase identity", () => {
     persistBaseUrl("https://api.example.com/v1");
     expect(withBase("/api/sessions")).toBe("https://api.example.com/v1/api/sessions");
     expect(withBase("/api/sessions")).not.toBe("https://api.example.com/api/sessions");
+  });
+});
+
+describe("absoluteApiUrl", () => {
+  beforeEach(() => { clearBaseUrl(); localStorage.clear(); vi.unstubAllEnvs(); });
+  afterEach(() => { clearBaseUrl(); localStorage.clear(); vi.unstubAllEnvs(); });
+
+  it("uses the current origin with no base", () => {
+    expect(absoluteApiUrl()).toBe(window.location.origin);
+    expect(absoluteApiUrl("/api/sessions")).toBe(`${window.location.origin}/api/sessions`);
+  });
+
+  it("prefixes the resolved base without doubling slashes", () => {
+    persistBaseUrl("/service-endpoint-wacalls");
+    expect(absoluteApiUrl()).toBe(`${window.location.origin}/service-endpoint-wacalls`);
+    expect(absoluteApiUrl("/api/sessions"))
+      .toBe(`${window.location.origin}/service-endpoint-wacalls/api/sessions`);
+  });
+
+  it("keeps an absolute base and resolves it at call time", () => {
+    persistBaseUrl("https://api.example.com/root");
+    expect(absoluteApiUrl("/api/sessions")).toBe("https://api.example.com/root/api/sessions");
+    persistBaseUrl("/next");
+    expect(absoluteApiUrl("/api/sessions"))
+      .toBe(`${window.location.origin}/next/api/sessions`);
   });
 });
 
