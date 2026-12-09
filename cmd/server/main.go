@@ -56,13 +56,7 @@ func main() {
 		allowHosts = append(allowHosts, h)
 	}
 
-	var origins []string
-	for _, o := range strings.Split(*allowedOrigins, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			origins = append(origins, o)
-		}
-	}
+	origins := parseOrigins(*allowedOrigins)
 
 	level := slog.LevelInfo
 	if *debug {
@@ -143,4 +137,22 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+}
+
+// parseOrigins splits the flag/env value into an origin allowlist. A literal
+// "*" means "no allowlist": returning nil makes withCORS use the safe wildcard
+// branch (ACAO "*" without credentials) instead of echoing an origin and
+// pairing it with Access-Control-Allow-Credentials.
+func parseOrigins(raw string) []string {
+	var origins []string
+	for _, o := range strings.Split(raw, ",") {
+		o = strings.TrimSpace(o)
+		if o == "*" {
+			return nil
+		}
+		if o != "" {
+			origins = append(origins, o)
+		}
+	}
+	return origins
 }
