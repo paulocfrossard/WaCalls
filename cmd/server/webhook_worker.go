@@ -115,10 +115,15 @@ func (w *webhookWorker) Dispatch(eventType string, payload any) {
 	if !webhookEvents[eventType] {
 		return
 	}
+	deliveryID, err := newSessionID()
+	if err != nil {
+		w.log.Error("webhook delivery id generation failed", "event", eventType, "err", err)
+		return
+	}
 	env := WebhookEvent{
 		Event:      eventType,
 		Timestamp:  time.Now().UTC(),
-		DeliveryID: newSessionID(),
+		DeliveryID: deliveryID,
 		Data:       webhookData(eventType, payload),
 	}
 	body, err := json.Marshal(env)

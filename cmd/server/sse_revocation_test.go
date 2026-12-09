@@ -59,7 +59,7 @@ func seedSSEUser(t *testing.T, s *server, id, username string) {
 // seedSSESession inserts a session and returns its id and raw token.
 func seedSSESession(t *testing.T, s *server, userID, rawToken string) string {
 	t.Helper()
-	id := newSessionID()
+	id := mustSessionID(t)
 	now := time.Now()
 	if err := s.auth.insertSession(context.Background(), id, userID, sha256Hex(rawToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatalf("insert session: %v", err)

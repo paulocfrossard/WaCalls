@@ -453,7 +453,7 @@ func (s *server) consumeSSETicket(raw string) (authInfo, bool) {
 	if raw == "" {
 		return authInfo{}, false
 	}
-	now := time.Now()
+	now := s.currentTime()
 	hash := sha256Hex(raw)
 	s.sseTicketMu.Lock()
 	s.pruneSSETicketsLocked(now)
@@ -513,10 +513,18 @@ func (s *server) consumeSSETicket(raw string) (authInfo, bool) {
 	}
 
 	// Claim the ticket: only the request that still sees this exact entry wins,
-	// so two concurrent consumers cannot both succeed.
+	// so two concurrent consumers cannot both succeed. Re-check expiry here,
+	// under the same lock, because the revalidation above can take up to
+	// sseTicketRevalidateTimeout: a ticket that died in that window must not be
+	// marked used and must never open a stream.
 	s.sseTicketMu.Lock()
 	cur := s.sseTickets[hash]
 	if cur != t {
+		s.sseTicketMu.Unlock()
+		return authInfo{}, false
+	}
+	if !s.currentTime().Before(t.expiresAt) {
+		delete(s.sseTickets, hash)
 		s.sseTicketMu.Unlock()
 		return authInfo{}, false
 	}

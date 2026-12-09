@@ -46,10 +46,10 @@ func newWebhookRBACServer(t *testing.T) (*server, string, string) {
 	const adminToken = "rbac-admin-token"
 	const operatorToken = "rbac-operator-token"
 	now := time.Now()
-	if err := s.auth.insertSession(ctx, newSessionID(), adminID, sha256Hex(adminToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
+	if err := s.auth.insertSession(ctx, mustSessionID(t), adminID, sha256Hex(adminToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatalf("seed admin session: %v", err)
 	}
-	if err := s.auth.insertSession(ctx, newSessionID(), "rbac-op-user", sha256Hex(operatorToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
+	if err := s.auth.insertSession(ctx, mustSessionID(t), "rbac-op-user", sha256Hex(operatorToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatalf("seed operator session: %v", err)
 	}
 

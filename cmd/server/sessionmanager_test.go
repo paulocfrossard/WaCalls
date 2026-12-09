@@ -42,7 +42,7 @@ func newTestManager(t *testing.T) *SessionManager {
 
 func (m *SessionManager) addUnconnected(t *testing.T, name string) *Session {
 	t.Helper()
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(m.appCtx, id, name); err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func addCredentialedSession(t *testing.T, m *SessionManager, name string) *Sessi
 	device := m.container.NewDevice()
 	device.ID = &jid
 	client := whatsmeow.NewClient(device, waLog.Noop)
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(m.appCtx, id, name); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestRestoreKeepsUnscannedSession(t *testing.T) {
 	t.Cleanup(m.disconnectAll)
 	ctx := context.Background()
 
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(ctx, id, "never scanned"); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestRestoreUnscannedIsLoggedOut(t *testing.T) {
 	t.Cleanup(m.disconnectAll)
 	ctx := context.Background()
 
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(ctx, id, "never scanned"); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestRestoreStillDropsBrokenRows(t *testing.T) {
 	t.Cleanup(m.disconnectAll)
 	ctx := context.Background()
 
-	badJID := newSessionID()
+	badJID := mustSessionID(t)
 	if err := m.store.insert(ctx, badJID, "bad jid"); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestRestoreStillDropsBrokenRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	noDevice := newSessionID()
+	noDevice := mustSessionID(t)
 	if err := m.store.insert(ctx, noDevice, "no device"); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestRestoreMissingDeviceBecomesLoggedOut(t *testing.T) {
 	t.Cleanup(m.disconnectAll)
 	ctx := context.Background()
 
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(ctx, id, "device removed"); err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +393,7 @@ func insertPairedSession(t *testing.T, m *SessionManager, ctx context.Context) s
 	if err := dev.Save(ctx); err != nil {
 		t.Fatal(err)
 	}
-	id := newSessionID()
+	id := mustSessionID(t)
 	if err := m.store.insert(ctx, id, "paired"); err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestRestorePrunesOldUnscanned(t *testing.T) {
 
 	ids := make([]string, 12)
 	for i := 0; i < 12; i++ {
-		id := newSessionID()
+		id := mustSessionID(t)
 		ids[i] = id
 		if err := m.store.insert(ctx, id, "unscanned"); err != nil {
 			t.Fatal(err)
@@ -471,7 +471,7 @@ func TestRestorePrunesOnlyUnscanned(t *testing.T) {
 
 	unscannedIDs := make([]string, 5)
 	for i := 0; i < 5; i++ {
-		id := newSessionID()
+		id := mustSessionID(t)
 		unscannedIDs[i] = id
 		if err := m.store.insert(ctx, id, "unscanned"); err != nil {
 			t.Fatal(err)
@@ -502,7 +502,7 @@ func TestRestorePrunesOnlyUnscanned(t *testing.T) {
 
 	// Insert 8 more unscanned (total 13 unscanned).
 	for i := 0; i < 8; i++ {
-		id := newSessionID()
+		id := mustSessionID(t)
 		if err := m.store.insert(ctx, id, "unscanned"); err != nil {
 			t.Fatal(err)
 		}
