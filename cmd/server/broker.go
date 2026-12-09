@@ -496,13 +496,33 @@ func (b *Broker) broadcast(ev any) {
 
 	// Snapshot the subscriber set under RLock and send outside it, so a slow
 	// or contended receiver never blocks Subscribe/unsubscribe/Revoke.
+	// call-status and incoming carry peer metadata, so they are scoped by the
+	// same principal predicate as call-list: an operator must not learn another
+	// operator's peer. Read the call's conflict bucket while still holding the
+	// lock; a missing record yields an empty bucket, which fails closed for
+	// operators just like an orphan in call-list.
 	b.mu.RLock()
 	subs := make([]*subscriber, 0, len(b.subs))
 	for s := range b.subs {
 		subs = append(subs, s)
 	}
+	scoped := false
+	ownerKey := ""
+	if m, ok := ev.(map[string]any); ok {
+		if t, _ := m["type"].(string); t == "call-status" || t == "incoming" {
+			scoped = true
+			sid, _ := m["sessionId"].(string)
+			id, _ := m["id"].(string)
+			if c, ok := b.calls[callKey{sid, id}]; ok && c != nil {
+				ownerKey = c.ownerKey
+			}
+		}
+	}
 	b.mu.RUnlock()
 	for _, s := range subs {
+		if scoped && !canSeeCall(s.principal.role, s.principal.userID, s.principal.authDisabled, ownerKey) {
+			continue
+		}
 		if !s.wantsEvent(ev) {
 			continue
 		}
@@ -784,11 +804,10 @@ func (b *Broker) broadcastCallList() {
 		b.Dispatcher.Dispatch("call-list", map[string]any{"type": "call-list", "calls": calls})
 	}
 
-	// RESIDUAL (owner exposure): call-status and the session events still
-	// carry the raw Owner (UI client id) to every subscriber. That exposes an
-	// opaque identifier used for own-call detection, not a credential, so it
-	// cannot be replayed to claim a call (claims are authorized by ownerKey).
-	// call-list itself is filtered per subscriber below.
+	// call-list itself is filtered per subscriber below. call-status and
+	// incoming are filtered by the same principal predicate in broadcast()
+	// before reaching a subscriber, so peer metadata is not leaked across
+	// operators. Raw Owner remains an opaque UI id (claims use ownerKey).
 	for _, s := range subs {
 		list := make([]CallRecord, 0, len(calls))
 		for _, c := range calls {

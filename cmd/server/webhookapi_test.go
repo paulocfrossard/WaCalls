@@ -52,7 +52,7 @@ func postJSON(t *testing.T, h http.Handler, path string, body any) *httptest.Res
 }
 
 func TestWebhookCreateValidation(t *testing.T) {
-	s, _ := testServerWithWebhooks(t, nil)
+	s, _ := testServerWithWebhooks(t, []string{"example.com"})
 	h := s.routes()
 
 	cases := []struct {
@@ -66,10 +66,10 @@ func TestWebhookCreateValidation(t *testing.T) {
 		{"no host", map[string]any{"url": "http://", "secret": "s"}, 400},
 		{"ftp scheme", map[string]any{"url": "ftp://example.com", "secret": "s"}, 400},
 		{"missing secret", map[string]any{"url": "https://example.com"}, 400},
-		{"unknown event", map[string]any{"url": "https://e.com", "secret": "s", "events": []string{"incomming"}}, 400},
-		{"empty event", map[string]any{"url": "https://e.com", "secret": "s", "events": []string{""}}, 400},
-		{"event with surrounding space is trimmed then accepted", map[string]any{"url": "https://e.com", "secret": "s", "events": []string{" incoming "}}, 201},
-		{"event with internal typo", map[string]any{"url": "https://e.com", "secret": "s", "events": []string{"incom ing"}}, 400},
+		{"unknown event", map[string]any{"url": "https://example.com", "secret": "s", "events": []string{"incomming"}}, 400},
+		{"empty event", map[string]any{"url": "https://example.com", "secret": "s", "events": []string{""}}, 400},
+		{"event with surrounding space is trimmed then accepted", map[string]any{"url": "https://example.com", "secret": "s", "events": []string{" incoming "}}, 201},
+		{"event with internal typo", map[string]any{"url": "https://example.com", "secret": "s", "events": []string{"incom ing"}}, 400},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestWebhookCreateValidation(t *testing.T) {
 }
 
 func TestWebhookCreateNormalizesEventsAndURL(t *testing.T) {
-	s, st := testServerWithWebhooks(t, nil)
+	s, st := testServerWithWebhooks(t, []string{"example.com"})
 	h := s.routes()
 
 	rec := postJSON(t, h, "/api/webhooks", map[string]any{
@@ -113,7 +113,7 @@ func TestWebhookCreateNormalizesEventsAndURL(t *testing.T) {
 }
 
 func TestWebhookListOmitsSecret(t *testing.T) {
-	s, st := testServerWithWebhooks(t, nil)
+	s, st := testServerWithWebhooks(t, []string{"example.com"})
 	if _, err := st.Create(context.Background(), "https://example.com/hook", "topsecret", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestWebhookListOmitsSecret(t *testing.T) {
 }
 
 func TestWebhookDeleteStatusCodes(t *testing.T) {
-	s, st := testServerWithWebhooks(t, nil)
+	s, st := testServerWithWebhooks(t, []string{"example.com"})
 	h := s.routes()
 
 	// Delete unknown → 404.
@@ -173,7 +173,7 @@ func TestWebhookDeleteStatusCodes(t *testing.T) {
 }
 
 func TestWebhookDeleteDBErrorReturns500(t *testing.T) {
-	s, _ := testServerWithWebhooks(t, nil)
+	s, _ := testServerWithWebhooks(t, []string{"example.com"})
 	h := s.routes()
 	// Close the underlying DB to force a real error (not ErrNoRows).
 	// testServerWithWebhooks registers cleanup to close it; close now.
@@ -188,6 +188,24 @@ func TestWebhookDeleteDBErrorReturns500(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "error") {
 		t.Fatalf("expected error body, got %s", rec.Body.String())
+	}
+}
+
+func TestWebhookCreateDeniedWithoutAllowlist(t *testing.T) {
+	s, st := testServerWithWebhooks(t, nil)
+	h := s.routes()
+	rec := postJSON(t, h, "/api/webhooks", map[string]any{
+		"url": "https://example.com/hook", "secret": "s",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("registration without allowlist: got %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	hooks, err := st.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hooks) != 0 {
+		t.Fatalf("webhook persisted despite deny-by-default: %+v", hooks)
 	}
 }
 
@@ -255,7 +273,7 @@ func TestWebhookEventsSubsetFilterEndToEnd(t *testing.T) {
 	}))
 	defer srvB.Close()
 
-	_, st := testServerWithWebhooks(t, nil)
+	_, st := testServerWithWebhooks(t, []string{"example.com"})
 	if _, err := st.Create(context.Background(), srvA.URL, "sa", []string{"incoming"}); err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +283,7 @@ func TestWebhookEventsSubsetFilterEndToEnd(t *testing.T) {
 
 	// Wire a real worker + broker and drive the three eligible broadcasts.
 	w := newWebhookWorker(st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	allowLocalhostDelivery(t, w)
 	w.backoff = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 	b := NewBroker()
 	b.Dispatcher = w
@@ -314,11 +333,12 @@ func TestCallEndedWebhookCarriesPeerAndDirection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, st := testServerWithWebhooks(t, nil)
+	_, st := testServerWithWebhooks(t, []string{"example.com"})
 	if _, err := st.Create(context.Background(), srv.URL, "s", []string{"call-ended"}); err != nil {
 		t.Fatal(err)
 	}
 	w := newWebhookWorker(st, testLogger(), nil)
+	allowLocalhostDelivery(t, w)
 	w.backoff = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 	b := NewBroker()
 	b.Dispatcher = w

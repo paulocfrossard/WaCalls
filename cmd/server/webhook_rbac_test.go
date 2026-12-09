@@ -22,10 +22,11 @@ func newWebhookRBACServer(t *testing.T) (*server, string, string) {
 
 	dbPath := filepath.Join(t.TempDir(), "webhook_rbac.db")
 	s, err := newServer(cancelCtx, serverOptions{
-		DBPath:     dbPath,
-		AdminUser:  "admin",
-		AdminPass:  "adminpass123",
-		SessionTTL: time.Hour,
+		DBPath:            dbPath,
+		AdminUser:         "admin",
+		AdminPass:         "adminpass123",
+		WebhookAllowHosts: []string{"example.com"},
+		SessionTTL:        time.Hour,
 	}, testLogger())
 	if err != nil {
 		t.Fatalf("newServer: %v", err)
@@ -46,10 +47,10 @@ func newWebhookRBACServer(t *testing.T) (*server, string, string) {
 	const adminToken = "rbac-admin-token"
 	const operatorToken = "rbac-operator-token"
 	now := time.Now()
-	if err := s.auth.insertSession(ctx, newSessionID(), adminID, sha256Hex(adminToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
+	if err := s.auth.insertSession(ctx, mustSessionID(t), adminID, sha256Hex(adminToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatalf("seed admin session: %v", err)
 	}
-	if err := s.auth.insertSession(ctx, newSessionID(), "rbac-op-user", sha256Hex(operatorToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
+	if err := s.auth.insertSession(ctx, mustSessionID(t), "rbac-op-user", sha256Hex(operatorToken), now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatalf("seed operator session: %v", err)
 	}
 

@@ -28,8 +28,8 @@ func main() {
 	maxCalls := flag.Int("max-calls-per-session", 8, "max concurrent calls per session (0 = unlimited)")
 	maxTotalCalls := flag.Int("max-total-calls", 0, "max concurrent calls across all sessions (0 = unlimited)")
 	authSRTP := flag.Bool("srtp-auth", true, "verify SRTP HMAC tag on receive (legacy: false)")
-	webhookAllowHosts := flag.String("webhook-allow-hosts", "", "comma-separated hostnames webhooks may target (empty = any host)")
-	adminUser := flag.String("admin-user", "admin", "bootstrap admin username (used only when the users table is empty)")
+	webhookAllowHosts := flag.String("webhook-allow-hosts", "", "comma-separated hostnames webhooks may target (required; empty = deny all webhook targets)")
+	adminUser := flag.String("admin-user", "admin", "bootstrap admin username (used when no admin account exists)")
 	sessionTTL := flag.Duration("session-ttl", 24*time.Hour, "auth session lifetime")
 	allowedOrigins := flag.String("allowed-origins", os.Getenv("ALLOWED_ORIGINS"), "comma-separated CORS origins (empty = allow any origin; defaults to $ALLOWED_ORIGINS)")
 	authDisabled := flag.Bool("auth-disabled", false, "disable authentication on /api routes (insecure; dev only)")
@@ -40,7 +40,7 @@ func main() {
 	logbuf.SetEnabled(*debugLog)
 
 	// The bootstrap password only comes from the environment: flags are visible
-	// in the process list. When the users table is empty this value is required;
+	// in the process list. When no admin account exists this value is required;
 	// no password is generated or written to disk.
 	adminPassword := os.Getenv("WACALLS_ADMIN_PASSWORD")
 

@@ -59,7 +59,7 @@ func seedAuthAPIUser(t *testing.T, st *authStore, id, username, password, role s
 func seedAuthAPISession(t *testing.T, st *authStore, userID, rawToken string, ttl time.Duration) {
 	t.Helper()
 	now := time.Now()
-	if err := st.insertSession(context.Background(), newSessionID(), userID, sha256Hex(rawToken), now.UnixMilli(), now.Add(ttl).UnixMilli()); err != nil {
+	if err := st.insertSession(context.Background(), mustSessionID(t), userID, sha256Hex(rawToken), now.UnixMilli(), now.Add(ttl).UnixMilli()); err != nil {
 		t.Fatalf("insert session: %v", err)
 	}
 }
@@ -470,6 +470,41 @@ func TestLoginRateLimitIsPerSource(t *testing.T) {
 	// A different source with valid credentials is not blocked by the load.
 	if rec := postFrom("198.51.100.99", "alice", "right-password"); rec.Code != http.StatusCreated {
 		t.Fatalf("login from another source: got %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLoginEvictionPreservesSharedBuckets pins that trimming the limiter map
+// cannot zero a counter shared by other clients. The IP entry is deliberately
+// given the oldest window so a naive "evict oldest" pass would remove it.
+func TestLoginEvictionPreservesSharedBuckets(t *testing.T) {
+	s, _ := newAuthAPIServer(t)
+	now := time.Now()
+	old := now.Add(-10 * time.Minute)
+	ipKey := "ip:198.51.100.7"
+
+	s.loginMu.Lock()
+	s.loginAttempts = make(map[string]*loginAttempt)
+	s.loginAttempts[ipKey] = &loginAttempt{count: loginMaxAttemptsPerIP - 1, windowStart: old}
+	s.loginAttempts["global"] = &loginAttempt{count: 299, windowStart: old}
+	for i := 0; i <= loginMaxEntries; i++ {
+		s.loginAttempts[fmt.Sprintf("198.51.100.7|user-%d", i)] = &loginAttempt{count: 1, windowStart: now}
+	}
+	s.lastLoginPrune = now // keep the old windows from being pruned first
+	s.evictLoginAttemptsLocked()
+
+	ip := s.loginAttempts[ipKey]
+	global := s.loginAttempts["global"]
+	total := len(s.loginAttempts)
+	s.loginMu.Unlock()
+
+	if ip == nil || ip.count != loginMaxAttemptsPerIP-1 {
+		t.Fatalf("active IP bucket was evicted or reset: %+v", ip)
+	}
+	if global == nil || global.count != 299 {
+		t.Fatalf("global bucket was evicted or reset: %+v", global)
+	}
+	if total != loginMaxEntries {
+		t.Fatalf("limiter map size = %d, want %d after eviction", total, loginMaxEntries)
 	}
 }
 

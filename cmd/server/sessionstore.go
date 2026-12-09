@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"fmt"
 )
 
 type sessionRow struct {
@@ -68,10 +69,19 @@ func columnExists(ctx context.Context, db *sql.DB, table, column string) (bool, 
 	return false, rows.Err()
 }
 
-func newSessionID() string {
+// sessionIDRand is the entropy source for newSessionID. It is a variable so
+// tests can inject a failing reader; production always uses crypto/rand.
+var sessionIDRand = rand.Read
+
+// newSessionID returns 16 random bytes as hex. A failed read must never be
+// swallowed: returning the zero-filled buffer would hand out a predictable,
+// colliding identifier for sessions, API keys, webhooks and calls.
+func newSessionID() (string, error) {
 	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := sessionIDRand(b); err != nil {
+		return "", fmt.Errorf("newSessionID: random source: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func (s *sessionStore) list(ctx context.Context) ([]sessionRow, error) {

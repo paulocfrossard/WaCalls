@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -53,10 +54,15 @@ type webhookWorker struct {
 	jobs    chan webhookJob
 	backoff []time.Duration
 
-	// allowHosts, when non-empty, restricts delivery targets to these exact
-	// hostnames (case-insensitive, any port). Enforced at delivery time as
-	// well as at registration.
+	// allowHosts restricts delivery targets to these exact hostnames
+	// (case-insensitive, any port). An empty list denies every target: webhook
+	// egress is opt-in, never implicitly open. Enforced at registration and
+	// again at delivery.
 	allowHosts []string
+
+	// lookupIPs resolves the target host at delivery time. It is a field so
+	// tests can supply deterministic answers without depending on DNS.
+	lookupIPs func(context.Context, string) ([]net.IP, error)
 
 	// lookupTimeout bounds GetForEvent so a stalled SQLite pool (MaxOpenConns=1
 	// shared with whatsmeow) cannot pin a worker forever. Slightly above the
@@ -102,6 +108,7 @@ func newWebhookWorker(store *webhookStore, log *slog.Logger, allowHosts []string
 		// Exponential backoff between the 3 total attempts (1s then 5s).
 		backoff:       []time.Duration{1 * time.Second, 5 * time.Second},
 		allowHosts:    allowHosts,
+		lookupIPs:     lookupWebhookIPs,
 		lookupTimeout: defaultLookupTimeout,
 		jobTimeout:    defaultJobTimeout,
 		sem:           make(chan struct{}, maxHooksPerJob),
@@ -115,10 +122,15 @@ func (w *webhookWorker) Dispatch(eventType string, payload any) {
 	if !webhookEvents[eventType] {
 		return
 	}
+	deliveryID, err := newSessionID()
+	if err != nil {
+		w.log.Error("webhook delivery id generation failed", "event", eventType, "err", err)
+		return
+	}
 	env := WebhookEvent{
 		Event:      eventType,
 		Timestamp:  time.Now().UTC(),
-		DeliveryID: newSessionID(),
+		DeliveryID: deliveryID,
 		Data:       webhookData(eventType, payload),
 	}
 	body, err := json.Marshal(env)
@@ -206,9 +218,10 @@ func (w *webhookWorker) deliver(ctx context.Context, job webhookJob) {
 }
 
 func (w *webhookWorker) deliverOne(ctx context.Context, h Webhook, job webhookJob) {
-	// Defense in depth: re-check URL policy at delivery time (protects rows
-	// created before a -webhook-allow-hosts flag was set).
-	if err := validateWebhookURL(h.URL, w.allowHosts); err != nil {
+	// Defense in depth: re-check URL and resolved-IP policy at delivery time
+	// (protects rows created before a -webhook-allow-hosts flag was set, and
+	// DNS answers that changed since registration).
+	if err := validateWebhookTarget(ctx, h.URL, w.allowHosts, w.lookupIPs); err != nil {
 		w.log.Error("webhook delivery skipped by URL policy",
 			"url", redactURL(h.URL), "event", job.event.Event, "err", err)
 		return
@@ -292,8 +305,10 @@ func signPayload(payload []byte, secret string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// validateWebhookURL enforces scheme, host presence, length, and the optional
-// hostname allowlist. Used both at registration and at delivery time.
+// validateWebhookURL enforces scheme, host presence, length and the explicit
+// hostname allowlist. Used at registration (and again at delivery). With no
+// allowlist the answer is deny: outbound webhooks are an opt-in capability,
+// not an open egress channel to whatever an admin once typed into a form.
 func validateWebhookURL(rawURL string, allowHosts []string) error {
 	if len(rawURL) == 0 || len(rawURL) > 2048 {
 		return errInvalidURL("url must be 1..2048 characters")
@@ -309,7 +324,7 @@ func validateWebhookURL(rawURL string, allowHosts []string) error {
 		return errInvalidURL("url must include a host")
 	}
 	if len(allowHosts) == 0 {
-		return nil
+		return errInvalidURL("webhook target denied: no allowlist configured")
 	}
 	host := u.Hostname()
 	for _, allowed := range allowHosts {
@@ -318,6 +333,96 @@ func validateWebhookURL(rawURL string, allowHosts []string) error {
 		}
 	}
 	return errInvalidURL("host not in webhook allowlist")
+}
+
+// lookupWebhookIPs is the production resolver used at delivery time.
+func lookupWebhookIPs(ctx context.Context, host string) ([]net.IP, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+// cgnatBlock is 100.64.0.0/10, the shared address space used by carrier-grade
+// NAT. It is not globally routable and must be treated as internal.
+var cgnatBlock = func() *net.IPNet {
+	_, n, err := net.ParseCIDR("100.64.0.0/10")
+	if err != nil {
+		panic("webhook: invalid CGNAT CIDR")
+	}
+	return n
+}()
+
+// metadataIP is the AWS/GCP-style instance metadata endpoint. It is already
+// link-local, but spelled out so the intent is explicit in the policy.
+var metadataIP = net.IPv4(169, 254, 169, 254)
+
+// isPublicWebhookIP reports whether ip is safe to dial for a webhook. Every
+// non-global range is denied: loopback, RFC1918, link-local (including the
+// metadata address), CGNAT, multicast, unspecified, IPv6 ULA and reserved
+// space. IPv4-mapped IPv6 addresses are normalized with To4 first so the v4
+// rules cannot be bypassed by an ::ffff: prefix.
+func isPublicWebhookIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4.Equal(metadataIP) || cgnatBlock.Contains(v4) {
+			return false
+		}
+		ip = v4
+	}
+	return ip.IsGlobalUnicast() &&
+		!ip.IsLoopback() &&
+		!ip.IsPrivate() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() &&
+		!ip.IsInterfaceLocalMulticast() &&
+		!ip.IsMulticast() &&
+		!ip.IsUnspecified()
+}
+
+// validateWebhookTarget validates the URL policy AND every IP the host
+// currently resolves to. Fail closed on lookup errors, empty answers and any
+// unsafe answer: a mixed DNS response must not be usable to reach an internal
+// address through an otherwise allowlisted hostname.
+func validateWebhookTarget(ctx context.Context, rawURL string, allowHosts []string, resolver func(context.Context, string) ([]net.IP, error)) error {
+	if err := validateWebhookURL(rawURL, allowHosts); err != nil {
+		return err
+	}
+	host := mustWebhookHost(rawURL)
+	if resolver == nil {
+		resolver = lookupWebhookIPs
+	}
+	ips, err := resolver(ctx, host)
+	if err != nil {
+		return errInvalidURL("webhook host resolution failed")
+	}
+	if len(ips) == 0 {
+		return errInvalidURL("webhook host has no addresses")
+	}
+	for _, ip := range ips {
+		if !isPublicWebhookIP(ip) {
+			return errInvalidURL("webhook target resolves to a non-public address")
+		}
+	}
+	return nil
+}
+
+// mustWebhookHost mirrors the parse already done by validateWebhookURL; it is
+// split out so validateWebhookTarget can reuse the policy without returning
+// the parsed URL from it.
+func mustWebhookHost(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 type urlError string

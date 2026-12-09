@@ -285,6 +285,39 @@ func (s *authStore) countUsers(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// countAdmins counts accounts that can actually administer the server. A
+// legacy operator row must not satisfy bootstrap: without an admin there is no
+// one who can create one through the API.
+func (s *authStore) countAdmins(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE role = 'admin' AND id <> 'dev'`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("authstore: countAdmins: %w", err)
+	}
+	return n, nil
+}
+
+// promoteToAdminWithPassword turns an existing non-admin account into an admin
+// whose password comes from the bootstrap secret. It is used only when the
+// database has zero admins and the configured admin username is already taken
+// by a legacy operator; an existing admin's password is never overwritten.
+func (s *authStore) promoteToAdminWithPassword(ctx context.Context, username string, password []byte) (bool, error) {
+	hash, err := bcrypt.GenerateFromPassword(password, bcryptCost)
+	if err != nil {
+		return false, fmt.Errorf("authstore: promoteToAdminWithPassword: hash: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET role = 'admin', password_hash = ? WHERE username = ? AND role <> 'admin'`,
+		string(hash), username)
+	if err != nil {
+		return false, fmt.Errorf("authstore: promoteToAdminWithPassword: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("authstore: promoteToAdminWithPassword: rows: %w", err)
+	}
+	return n > 0, nil
+}
+
 func (s *authStore) insertSession(ctx context.Context, id, userID, tokenHash string, createdAt, expiresAt int64) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions_auth (id, user_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,

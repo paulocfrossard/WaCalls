@@ -70,6 +70,21 @@ type server struct {
 	sseTicketMu        sync.Mutex
 	sseTickets         map[string]*sseTicket
 	lastSSETicketPrune time.Time
+
+	// clock returns the current time. Production leaves it nil (time.Now);
+	// tests advance it to model a ticket expiring during principal
+	// revalidation, between the first expiry check and the claim.
+	clock func() time.Time
+}
+
+// currentTime is the single clock used by the ticket consume path so an
+// expiry that happens during revalidation is observed before the ticket is
+// marked used.
+func (s *server) currentTime() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 // serverOptions configures newServer. The zero value is safe: AdminUser
@@ -307,14 +322,18 @@ func (s *server) ensureDevUser(ctx context.Context) error {
 var errEmptyDatabaseNoAdminPassword = errors.New(
 	"Banco de dados vazio. Forneça a variável de ambiente WACALLS_ADMIN_PASSWORD com a senha do admin inicial.")
 
-// bootstrapAdmin creates the initial admin user when the users table is empty.
+// bootstrapAdmin guarantees at least one admin account exists. It counts
+// admins, not users: a legacy operator row must not lock the operator out by
+// making bootstrap believe the server is provisioned.
 //
 // The password must come from WACALLS_ADMIN_PASSWORD: no password is ever
-// generated or written to disk. An existing admin row is reused as-is. The
-// insert stays idempotent (ON CONFLICT(username) DO NOTHING) so two instances
-// booting at the same time converge on one row instead of racing.
+// generated or written to disk. An existing admin row is reused as-is — its
+// password is never replaced. If the configured username is taken by a
+// non-admin, that row is explicitly promoted and its password reset from the
+// same environment secret. The insert stays idempotent (ON CONFLICT(username)
+// DO NOTHING) so concurrent boots converge instead of racing.
 func (s *server) bootstrapAdmin(ctx context.Context) error {
-	n, err := s.auth.countUsers(ctx)
+	n, err := s.auth.countAdmins(ctx)
 	if err != nil {
 		return err
 	}
@@ -325,24 +344,43 @@ func (s *server) bootstrapAdmin(ctx context.Context) error {
 		return errEmptyDatabaseNoAdminPassword
 	}
 
-	inserted, err := s.auth.insertUserIfAbsent(ctx, newSessionID(), s.adminUser, []byte(s.adminPass), "admin", time.Now().UnixMilli())
+	id, err := newSessionID()
 	if err != nil {
 		return err
 	}
+	inserted, err := s.auth.insertUserIfAbsent(ctx, id, s.adminUser, []byte(s.adminPass), "admin", time.Now().UnixMilli())
+	if err != nil {
+		return err
+	}
+	promoted := false
 	if !inserted {
-		// Lost the bootstrap race; the winner's password is the valid one.
-		s.log.Info("admin user already exists; bootstrap skipped", "username", s.adminUser)
-		return nil
+		// The username is taken. With zero admins it can only be a legacy
+		// non-admin row; promote it so WACALLS_ADMIN_PASSWORD actually grants
+		// administrative access instead of leaving the server unmanageable.
+		promoted, err = s.auth.promoteToAdminWithPassword(ctx, s.adminUser, []byte(s.adminPass))
+		if err != nil {
+			return err
+		}
+		if !promoted {
+			// Lost the bootstrap race: another instance created an admin.
+			s.log.Info("admin user already exists; bootstrap skipped", "username", s.adminUser)
+			return nil
+		}
 	}
 
-	// Re-check: after a successful insert at least one user must exist.
-	if n, err = s.auth.countUsers(ctx); err != nil {
+	// Re-check the invariant, not just the row count: a successful insert or
+	// promotion must leave at least one admin.
+	if n, err = s.auth.countAdmins(ctx); err != nil {
 		return err
 	}
 	if n == 0 {
 		return fmt.Errorf("bootstrap: admin user was not persisted")
 	}
 
-	s.log.Info("admin user created", "username", s.adminUser)
+	if promoted {
+		s.log.Info("existing user promoted to admin", "username", s.adminUser)
+	} else {
+		s.log.Info("admin user created", "username", s.adminUser)
+	}
 	return nil
 }

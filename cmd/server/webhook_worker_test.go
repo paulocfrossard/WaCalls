@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,6 +23,17 @@ import (
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// allowLocalhostDelivery keeps delivery tests exercising the real allowlist
+// and IP-validation code while making the httptest server's loopback host
+// resolve to a public IP. Production never overrides the resolver.
+func allowLocalhostDelivery(t testing.TB, w *webhookWorker) {
+	t.Helper()
+	w.allowHosts = []string{"127.0.0.1"}
+	w.lookupIPs = func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("93.184.216.34")}, nil
+	}
 }
 
 func testWorker(t *testing.T) (*webhookStore, *webhookWorker) {
@@ -37,6 +49,7 @@ func testWorker(t *testing.T) (*webhookStore, *webhookWorker) {
 		t.Fatal(err)
 	}
 	w := newWebhookWorker(st, testLogger(), nil)
+	allowLocalhostDelivery(t, w)
 	// Accelerated backoff so the retry test finishes in milliseconds.
 	w.backoff = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 	return st, w
