@@ -70,7 +70,7 @@ func seedSSESession(t *testing.T, s *server, userID, rawToken string) string {
 // seedSSEApiKey inserts an API key and returns its id and raw key.
 func seedSSEApiKey(t *testing.T, s *server, userID, keyID, rawKey string) {
 	t.Helper()
-	if err := s.auth.insertApiKey(context.Background(), keyID, userID, "test-key", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli()); err != nil {
+	if err := s.auth.insertApiKey(context.Background(), keyID, userID, "test-key", sha256Hex(rawKey), rawKey[:apiKeyPrefixLen], time.Now().UnixMilli(), nil); err != nil {
 		t.Fatalf("insert api key: %v", err)
 	}
 }

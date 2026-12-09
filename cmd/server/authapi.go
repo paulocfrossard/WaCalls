@@ -540,7 +540,8 @@ func (s *server) handleApiKeyCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	prefix := raw[:apiKeyPrefixLen]
 	createdAt := time.Now().UnixMilli()
-	if err := s.auth.insertApiKey(r.Context(), id, userID, name, sha256Hex(raw), prefix, createdAt); err != nil {
+	// nil scope = global key. Session scoping is wired in a follow-up change.
+	if err := s.auth.insertApiKey(r.Context(), id, userID, name, sha256Hex(raw), prefix, createdAt, nil); err != nil {
 		s.log.Error("api key: insert failed", "err", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
