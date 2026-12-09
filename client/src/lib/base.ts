@@ -94,6 +94,23 @@ export function withBase(path: string): string {
   return path.startsWith("/") ? `${base}${path}` : `${base}/${path}`;
 }
 
+/**
+ * Resolve an API path to an absolute URL at call time (panel/localStorage/env
+ * are read through withBase → resolveBaseUrl, never cached at module load).
+ * Identity for an already-absolute URL; falls back to the joined relative path
+ * when there is no window origin (SSR/tests without a DOM).
+ */
+export function absoluteApiUrl(path?: string): string {
+  const suffix = path && path !== "/" ? (path.startsWith("/") ? path : `/${path}`) : "";
+  // withBase("") would append a trailing slash; the bare base is the URL here.
+  const joined = suffix ? withBase(suffix) : resolveBaseUrl();
+  if (/^https?:\/\//i.test(joined)) return joined;
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  if (!origin) return joined;
+  if (!joined) return origin;
+  return joined.startsWith("/") ? `${origin}${joined}` : `${origin}/${joined}`;
+}
+
 export function persistBaseUrl(raw: string): { ok: true; sessionOnly?: false } | { ok: true; sessionOnly: true } | { ok: false; reason: "validation" } {
   const n = normalizeBaseUrl(raw);
   if (!n.ok) return { ok: false, reason: "validation" };

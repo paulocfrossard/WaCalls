@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { logoutSession, pairSession } from "@/services/sessions";
+import { ApiSnippetButton } from "@/components/domain/session/ApiSnippetButton";
 import type { SessionInfo, SessionState } from "@/types/session";
 
 const statusLabel: Record<SessionState, string> = {
@@ -41,10 +42,13 @@ export const SessionHeader = ({ session }: { session: SessionInfo }) => {
         <Badge variant={statusVariant[session.state]}>{statusLabel[session.state]}</Badge>
       </div>
       {session.state === "open" ? (
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => logoutSession(session.id))}>
-          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />}
-          Disconnect
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ApiSnippetButton session={session} appearance="inline" />
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => run(() => logoutSession(session.id))}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Power className="h-4 w-4" />}
+            Disconnect
+          </Button>
+        </div>
       ) : (
         <Button size="sm" disabled={busy} onClick={() => run(() => pairSession(session.id))}>
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <QrCode className="h-4 w-4" />}
