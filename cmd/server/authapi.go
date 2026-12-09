@@ -15,15 +15,15 @@ import (
 
 const (
 	loginMaxAttempts = 10
-	// loginMaxAttemptsPerIP and loginMaxAttemptsGlobal bound username rotation:
-	// an attacker changing the username on every request would otherwise get a
-	// fresh per-username bucket each time and drive CPU through bcrypt. Both
-	// buckets share the same window and are reserved atomically with the
-	// IP|username bucket; a successful login refunds its own unit from each,
-	// so only failed attempts consume them.
-	loginMaxAttemptsPerIP  = 30
-	loginMaxAttemptsGlobal = 300
-	loginWindow            = time.Minute
+	// loginMaxAttemptsPerIP bounds username rotation from one source: an
+	// attacker changing the username on every request would otherwise get a
+	// fresh per-username bucket each time and drive CPU through bcrypt. It
+	// shares the same window and is reserved atomically with the IP|username
+	// bucket; a successful login refunds its own unit, so only failed attempts
+	// consume it. There is deliberately no cross-client bucket: one source
+	// must never be able to lock out every other client.
+	loginMaxAttemptsPerIP = 30
+	loginWindow           = time.Minute
 	// loginMaxUsername bounds the username before it is used as a map key.
 	loginMaxUsername = 64
 	// loginMaxEntries bounds the limiter map so a spray of distinct keys cannot
@@ -105,11 +105,11 @@ func (s *server) reserveLoginAttempts(buckets []loginBucket) bool {
 //
 // The IP|username entry is deleted outright: a decrement would leave earlier
 // failures counted against the next window, and a clean slate is the
-// documented post-success behaviour. The shared per-IP and global buckets are
-// different — they exist to bound total login work regardless of username, so
-// a success refunds exactly one unit from each (the reservation this request
-// made) and never more. That keeps the invariant that only failed attempts
-// consume them: failures are not refunded.
+// documented post-success behaviour. The shared per-IP bucket is different —
+// it bounds total login work from one source regardless of username, so a
+// success refunds exactly one unit (the reservation this request made) and
+// never more. That keeps the invariant that only failed attempts consume it:
+// failures are not refunded.
 func (s *server) clearLoginAttempt(buckets []loginBucket) {
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
@@ -215,13 +215,14 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := s.loginKey(r, body.Username)
-	// The per-IP and global buckets bound username rotation: without them an
-	// attacker could pick a fresh username per request and never refill a
-	// bucket while still forcing one bcrypt comparison each time.
+	// The per-IP bucket bounds username rotation: without it an attacker could
+	// pick a fresh username per request and never refill a bucket while still
+	// forcing one bcrypt comparison each time. Limits stay per source: an
+	// aggregate "global" bucket would let one origin exhaust a shared counter
+	// and deny login to every other client during the window.
 	buckets := []loginBucket{
 		{key: key, limit: loginMaxAttempts},
 		{key: "ip:" + truncateBytes(s.clientIP(r), loginMaxKeyIP), limit: loginMaxAttemptsPerIP},
-		{key: "global", limit: loginMaxAttemptsGlobal},
 	}
 	// Reserve atomically on entry (before any DB or bcrypt work); a rejected
 	// attempt is not charged and is deliberately not audited (otherwise rate
@@ -368,6 +369,30 @@ func (s *server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// bearerToken returns the Bearer credential the logout path would consume.
+// Empty means the handler falls back to the session cookie.
+func bearerToken(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if len(h) > len("Bearer ") && strings.EqualFold(h[:len("Bearer ")], "Bearer ") {
+		return strings.TrimSpace(h[len("Bearer "):])
+	}
+	return ""
+}
+
+// logoutUsesCookie reports whether handleLogout will revoke the session cookie
+// rather than a Bearer token. The CSRF gate in authMiddleware must use this
+// same rule: a junk Authorization or X-API-Key header does not change which
+// credential revokeSessionFromRequest actually consumes.
+func logoutUsesCookie(r *http.Request) bool {
+	if bearerToken(r) != "" {
+		return false
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		return true
+	}
+	return false
+}
+
 // revokeSessionFromRequest revokes the session token carried by the request
 // (Bearer header or session cookie) and returns the owning user id, if any.
 // An unusable token is not an error: logout stays idempotent.
@@ -375,10 +400,7 @@ func (s *server) revokeSessionFromRequest(r *http.Request) string {
 	if s.auth == nil {
 		return ""
 	}
-	token := ""
-	if h := r.Header.Get("Authorization"); len(h) > len("Bearer ") && strings.EqualFold(h[:len("Bearer ")], "Bearer ") {
-		token = strings.TrimSpace(h[len("Bearer "):])
-	}
+	token := bearerToken(r)
 	if token == "" {
 		if c, err := r.Cookie(sessionCookieName); err == nil {
 			token = strings.TrimSpace(c.Value)
