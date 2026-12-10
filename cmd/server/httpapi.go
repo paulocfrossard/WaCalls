@@ -10,7 +10,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +64,11 @@ func (s *server) routes() http.Handler {
 	// the payload exposes call IDs, SSRCs and audio telemetry.
 	mux.HandleFunc("GET /api/debug/logs", s.requireRole("admin", s.handleDebugLogs))
 
+	// Aggregated admin overview: sessions, process stats and recent diagnostics
+	// in one request. Admin-only, and additionally denied in auth-disabled mode
+	// by the handler (requireRole alone opens up there).
+	mux.HandleFunc("GET /api/admin/overview", s.requireRole("admin", s.handleAdminOverview))
+
 	// Health/readiness (no auth; LAN-facing). /healthz is liveness; /readyz
 	// reports active calls and relay readiness for orchestrators.
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -100,6 +104,7 @@ func noStorePath(p string) bool {
 		return true
 	}
 	return p == "/api/auth/users" || p == "/api/auth/login-sessions" || p == "/api/auth/audit" ||
+		p == "/api/admin/overview" ||
 		strings.HasPrefix(p, "/api/auth/login-sessions/")
 }
 
@@ -1013,26 +1018,22 @@ func (s *server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	fds := -1
-	if entries, err := os.ReadDir("/proc/self/fd"); err == nil {
-		fds = len(entries) - 1 // the directory fd itself appears in the listing
-		if fds < 0 {
-			fds = 0
-		}
+	stats, ok := s.serverStatsSnapshot()
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "stats unavailable"})
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"activeCalls":   s.broker.ActiveCallCount(),
-		"maxTotal":      s.broker.MaxTotalCalls(),
-		"goroutines":    runtime.NumGoroutine(),
-		"memoryBytes":   m.Alloc,
-		"sysBytes":      m.Sys,
-		"gcPauseNs":     m.PauseNs[(m.NumGC+255)%256],
-		"openFds":       fds,
-		"droppedEvents": s.broker.DroppedEvents(),
+		"activeCalls":   stats.ActiveCalls,
+		"maxTotal":      stats.MaxTotal,
+		"goroutines":    stats.Goroutines,
+		"memoryBytes":   stats.MemoryBytes,
+		"sysBytes":      stats.SysBytes,
+		"gcPauseNs":     stats.GCPauseNs,
+		"openFds":       stats.OpenFds,
+		"droppedEvents": stats.DroppedEvents,
 		"calls":         s.sessions.callStats(),
 	})
 }
