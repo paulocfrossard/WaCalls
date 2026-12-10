@@ -86,6 +86,19 @@ func authInfoFromContext(ctx context.Context) (authInfo, bool) {
 	return info, ok
 }
 
+// apiKeyScope returns the session scope that must be enforced for this
+// principal. Only non-admin API keys carrying a non-NULL keySessionID are
+// scoped: session/cookie credentials and admins have full access, and legacy
+// keys (NULL/empty) remain global. Keeping this rule in one place means the
+// session handlers and the SSE path cannot drift apart.
+func apiKeyScope(info authInfo) (string, bool) {
+	if info.method != "api_key" || info.role == "admin" ||
+		!info.keySessionID.Valid || info.keySessionID.String == "" {
+		return "", false
+	}
+	return info.keySessionID.String, true
+}
+
 // authMiddleware enforces authentication for /api routes.
 //
 // Public: POST /api/auth/login and POST /api/auth/logout (both must work
@@ -389,7 +402,11 @@ type sseTicket struct {
 	sessionID string
 	keyID     string
 	keyPrefix string
-	expiresAt time.Time
+	// keySessionID is the API key's session scope, NOT the session-token id
+	// above. It travels with the one-time ticket so the SSE stream is scoped
+	// to the same session as the credential that minted it.
+	keySessionID sql.NullString
+	expiresAt    time.Time
 }
 
 // sseTicketFromRequest extracts ?ticket= for GET /api/events only.
@@ -433,12 +450,13 @@ func (s *server) issueSSETicket(info authInfo) (string, int64, error) {
 		}
 	}
 	s.sseTickets[sha256Hex(raw)] = &sseTicket{
-		userID:    info.userID,
-		role:      info.role,
-		sessionID: info.sessionID,
-		keyID:     info.keyID,
-		keyPrefix: info.keyPrefix,
-		expiresAt: expiresAt,
+		userID:       info.userID,
+		role:         info.role,
+		sessionID:    info.sessionID,
+		keyID:        info.keyID,
+		keyPrefix:    info.keyPrefix,
+		keySessionID: info.keySessionID,
+		expiresAt:    expiresAt,
 	}
 	return raw, expiresAt.UnixMilli(), nil
 }
@@ -476,12 +494,13 @@ func (s *server) consumeSSETicket(raw string) (authInfo, bool) {
 		method = "api_key"
 	}
 	info := authInfo{
-		userID:    t.userID,
-		role:      t.role,
-		sessionID: t.sessionID,
-		keyID:     t.keyID,
-		keyPrefix: t.keyPrefix,
-		method:    method,
+		userID:       t.userID,
+		role:         t.role,
+		sessionID:    t.sessionID,
+		keyID:        t.keyID,
+		keyPrefix:    t.keyPrefix,
+		keySessionID: t.keySessionID,
+		method:       method,
 	}
 	s.sseTicketMu.Unlock()
 

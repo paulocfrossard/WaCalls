@@ -187,6 +187,61 @@ func (s *authStore) getUserByUsername(ctx context.Context, username string) (id,
 	return id, passwordHash, role, nil
 }
 
+// apiKeyNameInScope reports whether name is already used by a key in the same
+// scope. NULL (global/legacy) and each session id are distinct scopes, so the
+// NULL branch must be compared with IS rather than "=".
+//
+// The check is deliberately explicit at creation time: the schema has no
+// UNIQUE(name, session_id) index (legacy databases may already contain
+// duplicates), and the caller maps a true result to 409.
+func (s *authStore) apiKeyNameInScope(ctx context.Context, name string, scope sql.NullString) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM api_keys
+		  WHERE name = ? AND ((? IS NULL AND session_id IS NULL) OR session_id = ?))`,
+		name, scope, scope).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("authstore: apiKeyNameInScope: %w", err)
+	}
+	return exists, nil
+}
+
+// deleteSessionAndRevokeKeys removes a session row and revokes every key
+// scoped to it in ONE transaction. A failure rolls both back, so callers can
+// report 500 while the session (and its keys) remain intact.
+func (s *authStore) deleteSessionAndRevokeKeys(ctx context.Context, sessionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: begin: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE api_keys SET revoked = 1 WHERE session_id = ? AND revoked = 0`, sessionID); err != nil {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: revoke keys: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
+	if err != nil {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: delete session: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: rows: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: %w", sql.ErrNoRows)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("authstore: deleteSessionAndRevokeKeys: commit: %w", err)
+	}
+	committed = true
+	return nil
+}
+
 // insertApiKey stores a key. A nil sessionID means a global (legacy) key and
 // is stored as NULL; a non-nil value scopes the key to that session.
 func (s *authStore) insertApiKey(ctx context.Context, id, userID, name, keyHash, keyPrefix string, createdAt int64, sessionID *string) error {

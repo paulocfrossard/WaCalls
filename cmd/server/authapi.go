@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -196,6 +197,91 @@ func (s *server) evictLoginAttemptsLocked() {
 	}
 }
 
+// Key-creation limiter. It is intentionally independent of the login limiter:
+// buckets are user+scope (NULL/global and each session id are separate), not
+// client IP, and one more failed key POST must never exhaust a login budget.
+const (
+	keyCreateMaxAttempts = 20
+	keyCreateWindow      = time.Minute
+	keyCreateMaxEntries  = 10_000
+	keyCreatePruneTick   = time.Second
+	keyCreateMaxPart     = 128
+)
+
+// keyCreateAttempt is one independently-limited user+scope counter.
+type keyCreateAttempt struct {
+	count       int
+	windowStart time.Time
+}
+
+// keyCreateBucketKey namespaces the bucket to key creation and caps both parts
+// before they become map keys. A user cannot mint unlimited keys by rotating
+// session ids either: every (user, sid) pair has its own budget.
+func (s *server) keyCreateBucketKey(userID, scope string) string {
+	return "keycreate:" + truncateBytes(userID, keyCreateMaxPart) + "|" + truncateBytes(scope, keyCreateMaxPart)
+}
+
+// reserveKeyCreation charges one attempt against the user+scope bucket. It is
+// atomic under keyCreateMu (close the check-then-record TOCTOU window), and a
+// rejected attempt is not charged so a 429 cannot extend its own lockout.
+func (s *server) reserveKeyCreation(key string) bool {
+	s.keyCreateMu.Lock()
+	defer s.keyCreateMu.Unlock()
+	now := time.Now()
+	s.pruneKeyCreatesLocked(now)
+	if s.keyCreates == nil {
+		s.keyCreates = make(map[string]*keyCreateAttempt)
+	}
+	w := s.keyCreates[key]
+	if w != nil && now.Sub(w.windowStart) < keyCreateWindow && w.count >= keyCreateMaxAttempts {
+		return false
+	}
+	if w == nil || now.Sub(w.windowStart) >= keyCreateWindow {
+		w = &keyCreateAttempt{windowStart: now}
+		s.keyCreates[key] = w
+	}
+	w.count++
+	s.evictKeyCreatesLocked()
+	return true
+}
+
+func (s *server) pruneKeyCreatesLocked(now time.Time) {
+	if s.keyCreates == nil {
+		s.keyCreates = make(map[string]*keyCreateAttempt)
+		return
+	}
+	if !s.lastKeyCreatePrune.IsZero() && now.Sub(s.lastKeyCreatePrune) < keyCreatePruneTick {
+		return
+	}
+	s.lastKeyCreatePrune = now
+	for k, w := range s.keyCreates {
+		if w == nil || now.Sub(w.windowStart) >= keyCreateWindow {
+			delete(s.keyCreates, k)
+		}
+	}
+}
+
+func (s *server) evictKeyCreatesLocked() {
+	for len(s.keyCreates) > keyCreateMaxEntries {
+		var oldestKey string
+		var oldest time.Time
+		found := false
+		for k, w := range s.keyCreates {
+			if w == nil {
+				delete(s.keyCreates, k)
+				continue
+			}
+			if !found || w.windowStart.Before(oldest) {
+				oldestKey, oldest, found = k, w.windowStart, true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(s.keyCreates, oldestKey)
+	}
+}
+
 // handleLogin authenticates a username/password pair and issues a session.
 //
 //	POST /api/auth/login {"username","password"}
@@ -348,6 +434,28 @@ func (s *server) handleSSETicket(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
+	}
+	// The request may name the sessions it wants to stream. A scoped key may
+	// only ever name its own session; the ticket itself also carries the scope
+	// so GET /api/events can filter frames (and re-check explicit selections).
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	var body struct {
+		SessionID string   `json:"sessionId"`
+		Sessions  []string `json:"sessions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if scope, scoped := apiKeyScope(info); scoped {
+		requested := append([]string{body.SessionID}, body.Sessions...)
+		for _, sid := range requested {
+			if strings.TrimSpace(sid) != "" && strings.TrimSpace(sid) != scope {
+				s.auditRecord(r, actorFromContext(r.Context()), "api_key_scope_denied", "events", "scope="+scope)
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+				return
+			}
+		}
 	}
 	ticket, expiresAt, err := s.issueSSETicket(info)
 	if err != nil {
@@ -524,6 +632,12 @@ func (s *server) handleApiKeyCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(name) > apiKeyNameMax {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name too long"})
+		return
+	}
+	// Global (NULL scope) keys have their own user+scope budget, separate
+	// from both the login limiter and every session's bucket.
+	if !s.reserveKeyCreation(s.keyCreateBucketKey(userID, "")) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many key creations"})
 		return
 	}
 	raw, err := newApiKey()

@@ -26,6 +26,11 @@ type SessionManager struct {
 	log       *slog.Logger
 	maxCalls  int
 
+	// deleteSessionTx atomically removes the session row and revokes its
+	// scoped API keys. Wired by newServer; nil for managers built directly
+	// in tests, which fall back to the legacy best-effort store delete.
+	deleteSessionTx func(context.Context, string) error
+
 	mu sync.RWMutex
 	// sessions has no cap on paired sessions: paired/logged-out accounts are
 	// user-managed (created/deleted explicitly), so the only retention limit
@@ -299,6 +304,16 @@ func (m *SessionManager) Delete(ctx context.Context, id string) error {
 	if !ok {
 		return fmt.Errorf("no session %s", id)
 	}
+	// Persist first: the session row and its key revocation are one atomic
+	// write, and any failure leaves the session fully registered in memory.
+	// In particular, no WhatsApp logout/teardown happens on a DB error.
+	if m.deleteSessionTx != nil {
+		if err := m.deleteSessionTx(ctx, id); err != nil {
+			return fmt.Errorf("delete session %s: %w", id, err)
+		}
+	} else {
+		_ = m.store.delete(ctx, id)
+	}
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	s.mu.Lock()
@@ -319,7 +334,6 @@ func (m *SessionManager) Delete(ctx context.Context, id string) error {
 	}
 	s.teardownAllCalls()
 	m.unregister(id)
-	_ = m.store.delete(ctx, id)
 	m.broker.emitSessionList(m.infos())
 	m.log.Info("session deleted", "session", id)
 	return nil

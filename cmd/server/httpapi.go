@@ -42,6 +42,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sessions", s.handleSessionCreate)
 	mux.HandleFunc("DELETE /api/sessions/{sid}", s.handleSessionDelete)
 	mux.HandleFunc("POST /api/sessions/{sid}/logout", s.handleSessionLogout)
+	// Session-scoped API key issuance: admin-only, raw key returned once.
+	mux.HandleFunc("POST /api/sessions/{sid}/keys", s.requireRole("admin", s.handleSessionKeyCreate))
 	mux.HandleFunc("POST /api/sessions/{sid}/pair", s.handleSessionPair)
 	mux.HandleFunc("POST /api/sessions/{sid}/calls", s.handleStartCall)
 	mux.HandleFunc("POST /api/sessions/{sid}/calls/{id}/webrtc", s.handleWebRTC)
@@ -74,7 +76,31 @@ func (s *server) routes() http.Handler {
 			mux.Handle("/", s.spaHandler(s.staticDir))
 		}
 	}
-	return s.withSecurityHeaders(s.withCORS(s.authMiddleware(mux)))
+	return s.withSecurityHeaders(s.withNoStore(s.withCORS(s.authMiddleware(mux))))
+}
+
+// withNoStore marks every credential/session response uncacheable, including
+// 401/403/429 errors emitted by the auth middleware before a handler runs.
+// Keys (list/create/revoke) and session metadata must never be replayed from a
+// browser or shared proxy cache. SSE keeps its own "no-cache" header.
+func (s *server) withNoStore(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if noStorePath(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func noStorePath(p string) bool {
+	if p == "/api/sessions" || strings.HasPrefix(p, "/api/sessions/") {
+		return true
+	}
+	if p == "/api/auth/keys" || strings.HasPrefix(p, "/api/auth/keys/") {
+		return true
+	}
+	return p == "/api/auth/users" || p == "/api/auth/login-sessions" || p == "/api/auth/audit" ||
+		strings.HasPrefix(p, "/api/auth/login-sessions/")
 }
 
 // cspHeader is a same-origin-only policy for the SPA and the API. Inline
@@ -291,7 +317,37 @@ func (s *server) ownerKey(r *http.Request) string {
 	return "client:" + cid
 }
 
-func (s *server) sessionByID(w http.ResponseWriter, sid string) *Session {
+// requestedSessions parses the optional ?sessions= filter shared by the SSE
+// handler and the broker. An empty slice means every session.
+func requestedSessions(r *http.Request) []string {
+	var out []string
+	for _, sid := range strings.Split(r.URL.Query().Get("sessions"), ",") {
+		if sid = strings.TrimSpace(sid); sid != "" {
+			out = append(out, sid)
+		}
+	}
+	return out
+}
+
+// denyScopedKey audits and returns 403 when a session-scoped API key reaches
+// a session (or set of sessions) other than its own. Cookie/session
+// credentials, admins and legacy NULL-scope keys are never denied here.
+func (s *server) denyScopedKey(w http.ResponseWriter, r *http.Request, scope string, resource, requested string) bool {
+	s.auditRecord(r, actorFromContext(r.Context()), "api_key_scope_denied", resource, "scope="+scope+",requested="+requested)
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+	return false
+}
+
+// sessionByID resolves a session and enforces the API-key scope guard. The
+// scope check runs BEFORE the lookup so a key scoped to A cannot probe B's
+// existence: every cross-scope request gets the same 403.
+func (s *server) sessionByID(w http.ResponseWriter, r *http.Request, sid string) *Session {
+	if info, ok := authInfoFromContext(r.Context()); ok {
+		if scope, scoped := apiKeyScope(info); scoped && scope != sid {
+			s.denyScopedKey(w, r, scope, "session:"+sid, sid)
+			return nil
+		}
+	}
 	sess, ok := s.sessions.Get(sid)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such session"})
@@ -313,10 +369,22 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
+	// A scoped key cannot subscribe to another session's stream, even via the
+	// one-time ticket (which carries the same scope). The broker additionally
+	// filters every frame so an omitted ?sessions= cannot widen the scope.
+	if scope, scoped := apiKeyScope(info); scoped {
+		for _, sid := range requestedSessions(r) {
+			if sid != scope {
+				s.denyScopedKey(w, r, scope, "events", sid)
+				return
+			}
+		}
+	}
 	s.broker.serveSSEWithPrincipal(w, r, clientID(r), ssePrincipal{
 		sessionID:    info.sessionID,
 		keyID:        info.keyID,
 		userID:       info.userID,
+		keySessionID: info.keySessionID,
 		role:         info.role,
 		authDisabled: s.authDisabled || info.method == "disabled" || s.auth == nil,
 	})
@@ -448,7 +516,7 @@ func (s *server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
-	sess := s.sessionByID(w, r.PathValue("sid"))
+	sess := s.sessionByID(w, r, r.PathValue("sid"))
 	if sess == nil {
 		return
 	}
@@ -475,9 +543,108 @@ func (s *server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
 }
 
+// handleSessionKeyCreate issues an API key bound to one WhatsApp session.
+//
+//	POST /api/sessions/{sid}/keys {"name":"..."}
+//	→ 201 {"id","name","key","prefix","createdAt"}
+//
+// The raw key is returned in this response only: never logged, never audited,
+// never listed. The scope (sid) is written to api_keys.session_id and becomes
+// part of the credential's authorization boundary on every later request.
+func (s *server) handleSessionKeyCreate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	// requireRole opens up when auth is disabled/absent; minting a durable
+	// credential there would be a privilege escalation on a later secure boot.
+	if s.authDisabled {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "auth disabled"})
+		return
+	}
+	if s.auth == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "auth not configured"})
+		return
+	}
+	sid := r.PathValue("sid")
+	if s.sessionByID(w, r, sid) == nil {
+		return
+	}
+	userID, _, ok := userFromContext(r.Context())
+	if !ok || userID == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name required"})
+		return
+	}
+	if len(name) > apiKeyNameMax {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name too long"})
+		return
+	}
+	scope := sql.NullString{String: sid, Valid: true}
+	exists, err := s.auth.apiKeyNameInScope(r.Context(), name, scope)
+	if err != nil {
+		s.log.Error("api key: scope duplicate check failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if exists {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "key name already used in this scope"})
+		return
+	}
+	// Dedicated user+scope budget; a rejected attempt is not charged and
+	// login attempts remain untouched.
+	if !s.reserveKeyCreation(s.keyCreateBucketKey(userID, sid)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many key creations"})
+		return
+	}
+	raw, err := newApiKey()
+	if err != nil {
+		s.log.Error("api key: generation failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	id, err := newSessionID()
+	if err != nil {
+		s.log.Error("api key: id generation failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	prefix := raw[:apiKeyPrefixLen]
+	createdAt := time.Now().UnixMilli()
+	keyScope := sid
+	if err := s.auth.insertApiKey(r.Context(), id, userID, name, sha256Hex(raw), prefix, createdAt, &keyScope); err != nil {
+		s.log.Error("api key: insert failed", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	actor := actorFromContext(r.Context())
+	if actor == "" {
+		actor = userID
+	}
+	// Only the stored prefix is safe to persist: the raw key exists in this
+	// response and nowhere else (not in audit, logs, GET or the SPA).
+	s.auditRecord(r, actor, "create_key", "api_key", "id="+id+",prefix="+prefix+",session="+sid)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":        id,
+		"name":      name,
+		"key":       raw,
+		"prefix":    prefix,
+		"createdAt": createdAt,
+	})
+}
+
 func (s *server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("sid")
-	if s.sessionByID(w, sid) == nil {
+	if s.sessionByID(w, r, sid) == nil {
 		return
 	}
 	if err := s.sessions.Delete(r.Context(), sid); err != nil {
@@ -489,7 +656,7 @@ func (s *server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("sid")
-	if s.sessionByID(w, sid) == nil {
+	if s.sessionByID(w, r, sid) == nil {
 		return
 	}
 	if err := s.sessions.Logout(r.Context(), sid); err != nil {
@@ -501,7 +668,7 @@ func (s *server) handleSessionLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleSessionPair(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("sid")
-	if s.sessionByID(w, sid) == nil {
+	if s.sessionByID(w, r, sid) == nil {
 		return
 	}
 	if err := s.sessions.Pair(sid); err != nil {
@@ -516,37 +683,37 @@ func (s *server) handleSessionPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleStartCall(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		s.doStartCall(sess, w, r)
 	}
 }
 
 func (s *server) handleWebRTC(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		s.doWebRTC(sess, w, r)
 	}
 }
 
 func (s *server) handleAccept(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		s.doAccept(sess, w, r)
 	}
 }
 
 func (s *server) handleReject(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		s.doReject(sess, w, r)
 	}
 }
 
 func (s *server) handleEndCall(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		s.doEndCall(sess, w, r)
 	}
 }
 
 func (s *server) handleHistory(w http.ResponseWriter, r *http.Request) {
-	if sess := s.sessionByID(w, r.PathValue("sid")); sess != nil {
+	if sess := s.sessionByID(w, r, r.PathValue("sid")); sess != nil {
 		info, _ := authInfoFromContext(r.Context())
 		authDisabled := s.authDisabled || info.method == "disabled" || s.auth == nil
 		writeJSON(w, http.StatusOK, map[string]any{"rows": s.broker.historyRows(sess.id, 50, func(c *CallRecord) bool {
