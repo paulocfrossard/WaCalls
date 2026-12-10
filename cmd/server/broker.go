@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -95,6 +96,12 @@ type ssePrincipal struct {
 	sessionID string
 	keyID     string
 	userID    string
+
+	// keySessionID is the API key's session scope. Non-NULL means this stream
+	// belongs to one session and must never receive frames from another one.
+	// It is visibility data only: matches() keeps using sessionID/keyID/userID
+	// so revocation by credential is unaffected.
+	keySessionID sql.NullString
 
 	// role and authDisabled scope call-list/history visibility only (see
 	// canSeeCall). They deliberately do NOT participate in matches(): a
@@ -225,6 +232,82 @@ func (s *subscriber) wantsEvent(ev any) bool {
 		}
 	}
 	return true
+}
+
+// scopedEvent adapts one frame for a subscriber behind a session-scoped API
+// key. Unscoped principals (cookies, admins, legacy keys) see it unchanged.
+// A scoped subscriber never receives a frame tagged with another session —
+// including call-status/incoming/auth-state — while aggregate frames are
+// trimmed to its own session instead of dropped so its UI still has state.
+// This is visibility filtering only: canSeeCall/ownerKey are untouched.
+func scopedEvent(ev any, scope sql.NullString) (any, bool) {
+	if !scope.Valid || scope.String == "" {
+		return ev, true
+	}
+	m, ok := ev.(map[string]any)
+	if !ok {
+		return ev, true
+	}
+	if sid, ok := m["sessionId"].(string); ok && sid != "" && sid != scope.String {
+		return nil, false
+	}
+	copyMap := func() map[string]any {
+		cp := make(map[string]any, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		return cp
+	}
+	switch m["type"] {
+	case "session-list":
+		out := make([]any, 0)
+		switch sessions := m["sessions"].(type) {
+		case []SessionInfo:
+			for _, si := range sessions {
+				if si.ID == scope.String {
+					out = append(out, si)
+				}
+			}
+		case []any:
+			for _, si := range sessions {
+				if sm, ok := si.(map[string]any); ok {
+					if id, _ := sm["id"].(string); id == scope.String {
+						out = append(out, si)
+					}
+				}
+			}
+		}
+		cp := copyMap()
+		cp["sessions"] = out
+		return cp, true
+	case "call-list":
+		out := make([]CallRecord, 0)
+		switch calls := m["calls"].(type) {
+		case []CallRecord:
+			for _, c := range calls {
+				if c.SessionID == scope.String {
+					out = append(out, c)
+				}
+			}
+		case []any:
+			for _, c := range calls {
+				if rec, ok := c.(CallRecord); ok && rec.SessionID == scope.String {
+					out = append(out, rec)
+				}
+			}
+		}
+		cp := copyMap()
+		cp["calls"] = out
+		return cp, true
+	}
+	return ev, true
+}
+
+// writeScopedSSE writes one frame through the API-key scope filter.
+func writeScopedSSE(w http.ResponseWriter, f http.Flusher, scope sql.NullString, ev any) {
+	if scoped, ok := scopedEvent(ev, scope); ok {
+		writeSSE(w, f, scoped)
+	}
 }
 
 // callKey identifies a call by session and call id. Two different sessions
@@ -506,7 +589,18 @@ func (b *Broker) broadcast(ev any) {
 		if !s.wantsEvent(ev) {
 			continue
 		}
-		if !s.trySend(data) {
+		payload := data
+		if s.principal.keySessionID.Valid && s.principal.keySessionID.String != "" {
+			scoped, ok := scopedEvent(ev, s.principal.keySessionID)
+			if !ok {
+				continue
+			}
+			payload, err = json.Marshal(scoped)
+			if err != nil {
+				continue
+			}
+		}
+		if !s.trySend(payload) {
 			b.dropped.Add(1)
 			slog.Default().Warn("dropped broadcast frame", "subscriber", s.clientID)
 		}
@@ -810,7 +904,12 @@ func (b *Broker) broadcastCallList() {
 			}
 			list = append(list, c)
 		}
-		data, err := json.Marshal(map[string]any{"type": "call-list", "calls": list})
+		frame := map[string]any{"type": "call-list", "calls": list}
+		scoped, ok := scopedEvent(frame, s.principal.keySessionID)
+		if !ok {
+			continue
+		}
+		data, err := json.Marshal(scoped)
 		if err != nil {
 			continue
 		}
@@ -946,7 +1045,7 @@ func (b *Broker) serveSSEWithPrincipal(w http.ResponseWriter, r *http.Request, c
 			if !sub.wantsEvent(ev) {
 				continue
 			}
-			writeSSE(w, flusher, ev)
+			writeScopedSSE(w, flusher, p.keySessionID, ev)
 		}
 	}
 	// Send the current call list only to this new subscriber instead of
@@ -965,7 +1064,7 @@ func (b *Broker) serveSSEWithPrincipal(w http.ResponseWriter, r *http.Request, c
 		list = append(list, *c)
 	}
 	b.mu.RUnlock()
-	writeSSE(w, flusher, map[string]any{"type": "call-list", "calls": list})
+	writeScopedSSE(w, flusher, p.keySessionID, map[string]any{"type": "call-list", "calls": list})
 
 	interval := b.keepaliveInterval
 	if interval <= 0 {

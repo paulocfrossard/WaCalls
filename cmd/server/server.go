@@ -60,6 +60,13 @@ type server struct {
 	loginAttempts  map[string]*loginAttempt
 	lastLoginPrune time.Time
 
+	// keyCreateMu guards a limiter dedicated to API-key creation. It is
+	// deliberately separate from loginAttempts (user+scope buckets, not
+	// client-IP buckets) so key issuance cannot consume or reuse a login slot.
+	keyCreateMu        sync.Mutex
+	keyCreates         map[string]*keyCreateAttempt
+	lastKeyCreatePrune time.Time
+
 	// authFailMu guards the per-IP cap on auth_failed audit rows.
 	authFailMu        sync.Mutex
 	authFailCounts    map[string]*failedAuthWindow
@@ -227,6 +234,9 @@ func newServer(ctx context.Context, opts serverOptions, log *slog.Logger) (*serv
 	broker.Dispatcher = worker
 	worker.Start(ctx, 5)
 	mgr := newSessionManager(ctx, container, broker, store, waLogger, log, opts.MaxCalls)
+	// Session deletion and scoped-key revocation share one DB transaction.
+	// Directly constructed managers (tests) keep the legacy best-effort delete.
+	mgr.deleteSessionTx = auth.deleteSessionAndRevokeKeys
 	broker.SnapshotFn = mgr.snapshotEvents
 
 	// Generate the timing-parity dummy hash once. Doing it per request would
